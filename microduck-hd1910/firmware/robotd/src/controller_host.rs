@@ -853,6 +853,7 @@ impl Controller for ExternalShmController {
 #[derive(Debug, Clone, Copy)]
 pub struct LoopGates {
     pub ready: bool,
+    pub torque_on: bool,
     pub powered_off: bool,
     pub in_limp_fall: bool,
     pub imu_warm: bool,
@@ -872,6 +873,7 @@ pub struct CustomStep {
 /// Outcome of draining non-blocking control-plane requests at the top of a tick.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DrainOutcome {
+    pub limp_requested: bool,
     pub torque_cut: bool,
     pub new_period: Option<Duration>,
 }
@@ -979,7 +981,10 @@ impl ControllerHost {
         };
         let mut flags = 0u32;
         if gates.ready {
-            flags |= STATE_FLAG_READY | STATE_FLAG_TORQUE_ON;
+            flags |= STATE_FLAG_READY;
+        }
+        if gates.torque_on {
+            flags |= STATE_FLAG_TORQUE_ON;
         }
         if gates.fallen {
             flags |= STATE_FLAG_FALLEN;
@@ -1204,8 +1209,9 @@ impl ControllerHost {
         &mut self,
         safety: &mut Safety<T>,
         sensors: Option<&Sensors>,
-        gates: LoopGates,
+        mut gates: LoopGates,
         plane: &ControlPlane,
+        intents: &crate::intents::Intents,
     ) -> DrainOutcome {
         let mut outcome = DrainOutcome::default();
         for _ in 0..MAX_REQUESTS_PER_TICK {
@@ -1214,14 +1220,22 @@ impl ControllerHost {
             };
             match req {
                 ControlRequest::SetMode { request, reply } => {
+                    if matches!(&request, ModeRequest::Limp) {
+                        outcome.limp_requested = true;
+                    }
                     let result = self.handle_set_mode(
                         request,
                         safety,
                         sensors,
                         gates,
                         plane,
+                        intents,
                         &mut outcome.torque_cut,
                     );
+                    if outcome.limp_requested {
+                        gates.ready = false;
+                        gates.torque_on = safety.confirmed_torque() == Some(true);
+                    }
                     let _ = reply.send(result);
                 }
                 ControlRequest::Claim { params, reply } => {
@@ -1417,7 +1431,10 @@ impl ControllerHost {
         };
         let mut flags = 0u32;
         if gates.ready {
-            flags |= STATE_FLAG_READY | STATE_FLAG_TORQUE_ON;
+            flags |= STATE_FLAG_READY;
+        }
+        if gates.torque_on {
+            flags |= STATE_FLAG_TORQUE_ON;
         }
         if gates.fallen {
             flags |= STATE_FLAG_FALLEN;
@@ -1454,10 +1471,16 @@ impl ControllerHost {
         sensors: Option<&Sensors>,
         gates: LoopGates,
         plane: &ControlPlane,
+        intents: &crate::intents::Intents,
         torque_cut: &mut bool,
     ) -> Result<ModeStatus, String> {
         match request {
             ModeRequest::Limp => {
+                // Clear the same policy enable intent as robot.relax, even on a bus error.
+                intents.begin_relax_now();
+                safety.set_torque(false)
+                    .map_err(|e| format!("failed to disable torque: {e}"))?;
+                *torque_cut = true;
                 self.manager.limp();
                 self.external_bus.lock().unwrap().invalidate_all();
                 plane.bump_generation();
@@ -1468,12 +1491,6 @@ impl ControllerHost {
                 self.gains_dirty = false;
                 self.needs_gain_restore = false;
                 safety.reset_custom_slew(None);
-                if gates.ready {
-                    safety
-                        .set_torque(false)
-                        .map_err(|e| format!("failed to disable torque: {e}"))?;
-                    *torque_cut = true;
-                }
                 self.last_error = None;
                 Ok(ModeStatus {
                     mode: Mode::Limp,

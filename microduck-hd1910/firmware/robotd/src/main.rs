@@ -1827,6 +1827,8 @@ enum Bringup {
     /// No torque asked for yet. The loop still reads, publishes and holds — it just cannot make the
     /// robot do anything, which is the correct state for a robot nobody has asked to move.
     Limp,
+    /// Torque-off failed: stop the HOME ramp without claiming a known power state.
+    TorqueUnknown,
     /// Torque is on and the joints are ramping to the home pose. The policy does not drive yet: it
     /// would be stepping from wherever the robot was slumped, which is exactly the lurch the ramp
     /// exists to avoid.
@@ -2965,7 +2967,7 @@ async fn control_loop<T: RobotIo>(
             } else {
                 match bringup {
                     // Ramping. The end of the ramp does the swap, with the robot still at home.
-                    Bringup::Homing { .. } => {}
+                    Bringup::Homing { .. } | Bringup::TorqueUnknown => {}
                     // Nothing is moving, so there is no gait to protect and no home to ramp to.
                     // Swap now and stay limp: `Ready` means torque on and at home, and a ramp
                     // written to servos nobody powered is neither. Going through `Homing` from
@@ -3725,6 +3727,7 @@ async fn control_loop<T: RobotIo>(
 
         let loop_gates = controller_host::LoopGates {
             ready: bringup == Bringup::Ready,
+            torque_on: safety.confirmed_torque() == Some(true),
             powered_off,
             in_limp_fall,
             imu_warm,
@@ -3757,10 +3760,23 @@ async fn control_loop<T: RobotIo>(
             sensors.as_ref(),
             loop_gates,
             &state.controller_plane,
+            &intents,
         );
+        if drain.limp_requested {
+            snapshot.enabled = false;
+            if !drain.torque_cut {
+                // A partially failed disarm must not continue the HOME ramp.
+                bringup = Bringup::TorqueUnknown;
+                hold = coast.known_positions(hold);
+                was_driving = false;
+            }
+        }
         if drain.torque_cut {
             bringup = Bringup::Limp;
             was_driving = false;
+            if feetech && let Some(controller) = controller.as_mut() {
+                controller.reset_for_home();
+            }
         }
         if let Some(new_period) = drain.new_period {
             period = new_period;
@@ -3785,6 +3801,7 @@ async fn control_loop<T: RobotIo>(
         // changes, then optionally wait up to the bounded lockstep deadline.
         let shm_gates = controller_host::LoopGates {
             ready: bringup == Bringup::Ready,
+            torque_on: safety.confirmed_torque() == Some(true),
             ..loop_gates
         };
         controller_host.publish_state_shm(

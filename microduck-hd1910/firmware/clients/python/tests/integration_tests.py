@@ -163,6 +163,18 @@ def run_fake_suite(robotd_bin: Path) -> None:
             refused = c1.set_mode("external")
             assert not refused["accepted"], refused
 
+            # Limp during HOME must cut actual torque and cancel the ramp.
+            assert c1.init()["accepted"]
+            time.sleep(0.25)
+            snap = c1.read_state()
+            assert snap and not snap.ready, snap
+            homing_torque = snap.torque_on
+            assert c1.set_mode("limp")["accepted"]
+            time.sleep(2.1)
+            snap = c1.read_state()
+            assert snap and not snap.ready and not snap.torque_on, snap
+            assert homing_torque, "SHM must report confirmed torque during HOME"
+
             # Bring up via robot.init -> Ready.
             assert c1.init()["accepted"]
             deadline = time.monotonic() + 5.0
@@ -666,6 +678,23 @@ device = "default"
             assert not snap.ready and not snap.torque_on
             assert not client.set_mode("external")["accepted"]
 
+            # Limp mid-HOME must cut every register 40 and never re-arm.
+            assert client.init()["accepted"]
+            time.sleep(0.3)
+            assert all(s["torque"] == 1 for s in ctl({"op": "status"})["servos"])
+            homing_torque = client.read_state().torque_on
+            limp_start = time.monotonic_ns()
+            assert client.set_mode("limp")["accepted"]
+            time.sleep(2.1)
+            limp_end = time.monotonic_ns()
+            assert all(s["torque"] == 0 for s in ctl({"op": "status"})["servos"])
+            limp_writes = [event for event in map(json.loads, wire_log.read_text().splitlines())
+                           if limp_start <= event.get("monotonic_ns", 0) <= limp_end
+                           and event.get("instruction") == "SYNC_WRITE" and event.get("address") == 40]
+            assert limp_writes and {row["id"] for e in limp_writes for row in e["writes"] if row["data"] == [0]} == {10, 11, 12, 13, 14, 20, 21, 22, 23, 24, 30, 31, 32, 33, 34}
+            assert not any(row["data"] == [1] for e in limp_writes for row in e["writes"])
+            assert homing_torque, "SHM must report confirmed torque during HOME"
+
             # Arm via robot.init -> HOME ramp completes (~2s) -> Ready with model P=5, D=0, limit=1000.
             assert client.init()["accepted"]
             deadline = time.monotonic() + 5.0
@@ -680,6 +709,29 @@ device = "default"
                 s["torque"] == 1 and s["p"] == 5 and s["d"] == 0 and s["limit"] == 1000
                 for s in st_armed["servos"]
             ), st_armed
+
+            # Policy intent must be cleared by limp so the next tick cannot re-arm.
+            time.sleep(0.3)
+            enabled = client.enable(True)
+            assert enabled["accepted"], enabled
+            time.sleep(0.15)
+            enabled_limp_start = time.monotonic_ns()
+            assert client.set_mode("limp")["accepted"]
+            time.sleep(2.1)
+            enabled_limp_end = time.monotonic_ns()
+            assert all(s["torque"] == 0 for s in ctl({"op": "status"})["servos"])
+            writes = [event for event in map(json.loads, wire_log.read_text().splitlines())
+                      if enabled_limp_start <= event.get("monotonic_ns", 0) <= enabled_limp_end
+                      and event.get("instruction") == "SYNC_WRITE" and event.get("address") == 40]
+            assert writes and not any(row["data"] == [1] for event in writes for row in event["writes"])
+            assert client.init()["accepted"]
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                snap = client.read_state()
+                if snap and snap.ready:
+                    break
+                time.sleep(0.05)
+            assert snap and snap.ready
 
             # A short-age disjoint lease must not shorten another owner's command lifetime.
             with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as a, \

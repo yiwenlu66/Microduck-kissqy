@@ -157,6 +157,8 @@ impl LimitRuns {
 
 pub struct Safety<T: RobotIo> {
     io: T,
+    /// Last successful torque operation; errors can leave a partial/unknown bus state.
+    confirmed_torque: Option<bool>,
     config: SafetyConfig,
     /// How long gravity has been past the threshold. Reset by any upright sample.
     falling_for: Duration,
@@ -181,6 +183,7 @@ impl<T: RobotIo> Safety<T> {
     pub fn new(io: T, config: SafetyConfig) -> Self {
         Self {
             io,
+            confirmed_torque: None,
             config,
             falling_for: Duration::ZERO,
             fallen: false,
@@ -281,13 +284,24 @@ impl<T: RobotIo> Safety<T> {
         if !on {
             self.custom_last_applied = None;
         }
-        self.io.set_torque(on)
+        let result = self.io.set_torque(on);
+        self.confirmed_torque = result.as_ref().ok().map(|_| on);
+        result
+    }
+
+    /// Confirmed all-joint torque state, independently of readiness. Native
+    /// Feetech feedback can invalidate a previously successful operation.
+    pub fn confirmed_torque(&self) -> Option<bool> {
+        self.io.feetech_control_status()
+            .map(|status| status.torque_state_confirmed)
+            .unwrap_or(self.confirmed_torque)
     }
 
     /// Reboot these servos, and forget the gain cache: a rebooted servo comes back at its EEPROM
     /// gains, and a cache that still says the running gain is written would leave it there. The
     /// next [`Self::apply`] rewrites the gains on every servo.
     pub fn reboot_motors(&mut self, ids: &[u8]) -> Result<(), IoError> {
+        self.confirmed_torque = None;
         for &id in ids {
             tracing::warn!(id, "rebooting servo");
             self.io.reboot(id)?;

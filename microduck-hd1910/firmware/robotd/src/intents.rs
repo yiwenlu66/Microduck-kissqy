@@ -615,6 +615,13 @@ impl Intents {
         self.power.store(POWER_RELAX, Ordering::Relaxed);
     }
 
+    /// A control-thread relax is serviced immediately; discard any older pending
+    /// power request while applying the same enable-intent cancellation.
+    pub fn begin_relax_now(&self) {
+        self.set_enabled(false);
+        self.power.swap(POWER_NONE, Ordering::Relaxed);
+    }
+
     /// Take the pending request, leaving none.
     ///
     /// Called once per tick by the loop. A later request replaces an unread earlier one, which is
