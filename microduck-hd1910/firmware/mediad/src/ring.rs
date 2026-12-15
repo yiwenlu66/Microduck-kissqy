@@ -239,10 +239,26 @@ impl LumaSampler {
         }
     }
     fn sample(&self, source: &[u8], stride: usize, pixels: &[AtomicU8]) {
+        let width = self.source_size.0 as usize;
         for (dst, &row) in pixels.chunks_exact(self.columns.len()).zip(&self.rows) {
-            let src = &source[row * stride..(row + 1) * stride];
-            for (pixel, &column) in dst.iter().zip(&self.columns) {
-                pixel.store(src[column], Ordering::Relaxed);
+            let src = &source[row * stride..row * stride + width * 2];
+            if width * 3 == self.columns.len() * 4 {
+                // 1280 -> 960: each four UYVY pixels contribute their first three Y bytes.
+                // Fixed chunks remove per-pixel LUT loads and bounds checks at this common size.
+                for (src, dst) in src.chunks_exact(8).zip(dst.chunks_exact(3)) {
+                    dst[0].store(src[1], Ordering::Relaxed);
+                    dst[1].store(src[3], Ordering::Relaxed);
+                    dst[2].store(src[5], Ordering::Relaxed);
+                }
+            } else if width == self.columns.len() * 2 {
+                // Exact 2:1: take one Y byte from each UYVY pair, including odd output widths.
+                for (src, dst) in src.chunks_exact(4).zip(dst) {
+                    dst.store(src[1], Ordering::Relaxed);
+                }
+            } else {
+                for (pixel, &column) in dst.iter().zip(&self.columns) {
+                    pixel.store(src[column], Ordering::Relaxed);
+                }
             }
         }
     }
