@@ -125,6 +125,9 @@ pub struct RemoteIo {
     /// nothing is connected until the first read, so there is no earlier moment at which this
     /// could be known.
     load_reported: bool,
+    /// Simulated native HD-1910 gain vector for custom-controller handoff/recording.
+    /// Kept separate from the wire `gain` op (which uses Dynamixel scale where 200 = 1.0x).
+    last_joint_gains: Option<[crate::controller::Gains; NUM_JOINTS]>,
 }
 
 struct Link {
@@ -141,6 +144,7 @@ impl RemoteIo {
             link: None,
             complained: false,
             load_reported: false,
+            last_joint_gains: None,
         }
     }
 
@@ -297,9 +301,54 @@ impl RobotIo for RemoteIo {
         acked(ack, "the position gain")
     }
 
+    fn read_joint_gains(&mut self) -> Result<[crate::controller::Gains; NUM_JOINTS]> {
+        self.last_joint_gains
+            .ok_or_else(|| IoError::Bus("simulated joint gains require torque enabled".into()))
+    }
+
+    fn set_joint_gains(&mut self, gains: &[crate::controller::Gains; NUM_JOINTS]) -> Result<()> {
+        if self.last_joint_gains.is_none() {
+            return Err(IoError::Bus(
+                "simulated custom gains require torque enabled".into(),
+            ));
+        }
+        if gains.iter().any(|g| !g.valid()) {
+            return Err(IoError::Bus("invalid per-joint gains".into()));
+        }
+        self.last_joint_gains = Some(*gains);
+        Ok(())
+    }
+
+    fn restore_joint_gains(&mut self) -> Result<()> {
+        if self.last_joint_gains.is_none() {
+            return Ok(());
+        }
+        let gain = crate::controller::Gains {
+            kp: crate::deployment::firmware_p(),
+            kd: 0,
+            torque_limit: 1000,
+        };
+        self.last_joint_gains = Some([gain; NUM_JOINTS]);
+        Ok(())
+    }
+
     fn set_torque(&mut self, on: bool) -> Result<()> {
         let ack: Ack = self.call(&Request::Torque { on })?;
-        acked(ack, if on { "torque on" } else { "torque off" })
+        acked(ack, if on { "torque on" } else { "torque off" })?;
+        if on {
+            if self.last_joint_gains.is_none() {
+                self.last_joint_gains = Some(
+                    [crate::controller::Gains {
+                        kp: crate::deployment::firmware_p(),
+                        kd: 0,
+                        torque_limit: 1000,
+                    }; NUM_JOINTS],
+                );
+            }
+        } else {
+            self.last_joint_gains = None;
+        }
+        Ok(())
     }
 
     /// A simulated servo has no latched hardware error to clear and no firmware to restart, so
@@ -481,5 +530,39 @@ mod tests {
 
         let heard = sim.join().expect("the simulator thread");
         assert_eq!(heard.iter().filter(|l| l.contains("hello")).count(), 2);
+    }
+
+    #[test]
+    fn simulated_joint_gains_require_torque_validate_and_restore() {
+        let (addr, _sim) = simulator(vec![vec![HELLO, OK, OK]]);
+        let mut io = RemoteIo::at(addr);
+        assert!(io.read_joint_gains().is_err());
+
+        io.set_torque(true).unwrap();
+        let initial = io.read_joint_gains().unwrap();
+        assert_eq!(initial[0].kp, crate::deployment::firmware_p());
+
+        let mut custom = initial;
+        custom[2] = crate::controller::Gains {
+            kp: 12,
+            kd: 4,
+            torque_limit: 800,
+        };
+        io.set_joint_gains(&custom).unwrap();
+        assert_eq!(io.read_joint_gains().unwrap()[2].kp, 12);
+
+        let mut bad = custom;
+        bad[0].kp = 0;
+        assert!(io.set_joint_gains(&bad).is_err());
+        assert_eq!(io.read_joint_gains().unwrap()[2].kp, 12);
+
+        io.restore_joint_gains().unwrap();
+        assert_eq!(
+            io.read_joint_gains().unwrap()[2].kp,
+            crate::deployment::firmware_p()
+        );
+
+        io.set_torque(false).unwrap();
+        assert!(io.read_joint_gains().is_err());
     }
 }

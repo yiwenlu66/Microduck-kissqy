@@ -83,7 +83,7 @@ pub enum Mode {
 /// Safety: its caller still owns arm, fall, watchdog, and per-joint limit gates.
 pub struct Manager {
     mode: Mode,
-    active: Option<Box<dyn Controller>>,
+    active: Option<Box<dyn Controller + Send>>,
     output: Option<Command>,
     first_frame: bool,
     max_step_rad: f64,
@@ -114,7 +114,7 @@ impl Manager {
     pub fn select(
         &mut self,
         mode: Mode,
-        mut controller: Box<dyn Controller>,
+        mut controller: Box<dyn Controller + Send>,
         state: &State,
     ) -> Result<(), String> {
         if !matches!(mode, Mode::BuiltinPolicy | Mode::Plugin | Mode::External) {

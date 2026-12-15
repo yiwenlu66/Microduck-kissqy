@@ -207,6 +207,9 @@ pub struct Intents {
     /// `robot.rebootMotors`, pending: the ids to reboot (empty = all). A mutex rather than an
     /// atomic because it carries a list; the loop takes it with `try_lock`, so it can never wait.
     reboot_motors: Mutex<Option<Vec<u8>>>,
+    /// Monotonic counter bumped on every `robot.stop`, so custom controllers can be preempted
+    /// to hold without changing upstream `robot.stop` behaviour in built-in mode.
+    stop_generation: AtomicU64,
 }
 
 /// A pending policy change, as [`Intents::request_policy_change`] took it.
@@ -266,6 +269,8 @@ pub struct Snapshot {
     pub pose: PoseIntent,
     /// Mouth opening, 0..1.
     pub mouth: f64,
+    /// Incremented on every explicit `robot.stop`.
+    pub stop_generation: u64,
 }
 
 impl Default for Intents {
@@ -310,6 +315,7 @@ impl Intents {
                 value: false,
                 at_us: 0,
             }),
+            stop_generation: AtomicU64::new(0),
         }
     }
 
@@ -334,6 +340,7 @@ impl Intents {
     /// Zero the velocity now. Distinct from the deadman only in that it is deliberate.
     pub fn stop(&self) {
         self.set_twist([0.0; 3]);
+        self.stop_generation.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn set_pose(&self, pose: PoseIntent) {
@@ -702,6 +709,7 @@ impl Intents {
             enable_generation: enabled >> 1,
             pose,
             mouth: f64::from_bits(self.mouth.load(std::sync::atomic::Ordering::Relaxed)),
+            stop_generation: self.stop_generation.load(Ordering::Relaxed),
         }
     }
 }

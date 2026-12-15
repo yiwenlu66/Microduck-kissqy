@@ -47,6 +47,10 @@ use crate::obs::Command;
 pub const ACTUATOR_MIN: f64 = -std::f64::consts::PI;
 pub const ACTUATOR_MAX: f64 = std::f64::consts::PI;
 
+/// Default maximum per-tick position step for custom controllers (rad/tick).
+/// At 50 Hz, 0.25 rad/tick is 12.5 rad/s; custom modes can tighten this, never loosen.
+pub const DEFAULT_CUSTOM_MAX_STEP_RAD: f64 = 0.25;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SafetyConfig {
     /// Projected-gravity z above which the robot counts as falling. Upright reads about
@@ -88,6 +92,10 @@ pub enum Limit {
     Range,
     /// A target was `NaN` or infinite.
     NotFinite,
+    /// Custom-mode target delta exceeded the per-tick slew limit.
+    Slew,
+    /// Custom-mode motion was gated while the robot is fallen.
+    Fall,
 }
 
 /// What safety did with a tick's worth of targets.
@@ -133,6 +141,8 @@ struct LimitRuns {
     deadman: u64,
     range: u64,
     not_finite: u64,
+    slew: u64,
+    fall: u64,
 }
 
 impl LimitRuns {
@@ -160,6 +170,11 @@ pub struct Safety<T: RobotIo> {
     /// one news. Until one has, the robot has no driver to have lost. See
     /// [`Self::deadman_is_news`].
     deadman_armed: bool,
+    /// Last applied targets in custom mode, used for target slew limiting.
+    /// Unused by upstream `apply()` so default mode is byte-for-byte unchanged.
+    custom_last_applied: Option<[f64; NUM_JOINTS]>,
+    /// Per-tick target slew ceiling for custom modes (rad/tick).
+    custom_max_step_rad: f64,
 }
 
 impl<T: RobotIo> Safety<T> {
@@ -172,7 +187,34 @@ impl<T: RobotIo> Safety<T> {
             gain: None,
             runs: LimitRuns::default(),
             deadman_armed: false,
+            custom_last_applied: None,
+            custom_max_step_rad: DEFAULT_CUSTOM_MAX_STEP_RAD,
         }
+    }
+
+    /// Configure the custom-mode per-tick target slew ceiling (rad/tick).
+    pub fn set_custom_max_step_rad(&mut self, max_step_rad: f64) -> Result<(), &'static str> {
+        if !max_step_rad.is_finite() || max_step_rad <= 0.0 {
+            return Err("custom_max_step_rad must be positive and finite");
+        }
+        self.custom_max_step_rad = max_step_rad;
+        Ok(())
+    }
+
+    pub fn custom_max_step_rad(&self) -> f64 {
+        self.custom_max_step_rad
+    }
+
+    /// Anchor (on custom handoff) or clear (on custom exit) the custom slew filter.
+    pub fn reset_custom_slew(&mut self, anchor: Option<[f64; NUM_JOINTS]>) {
+        self.custom_last_applied = anchor.filter(|a| a.iter().all(|v| v.is_finite()));
+        self.runs.slew = 0;
+        self.runs.fall = 0;
+    }
+
+    /// The exact targets last written by [`Self::apply_custom`].
+    pub fn last_custom_targets(&self) -> Option<[f64; NUM_JOINTS]> {
+        self.custom_last_applied
     }
 
     pub fn read(&mut self) -> Result<Sensors, IoError> {
@@ -236,6 +278,9 @@ impl<T: RobotIo> Safety<T> {
     ///    gets written. A fallen robot with torque on is still commanded `hold` at `gain_limp`.
     pub fn set_torque(&mut self, on: bool) -> Result<(), IoError> {
         tracing::warn!(on, "torque");
+        if !on {
+            self.custom_last_applied = None;
+        }
         self.io.set_torque(on)
     }
 
@@ -445,8 +490,9 @@ impl<T: RobotIo> Safety<T> {
     }
 
     /// Apply a custom native gain vector before the position write. An invalid
-    /// frame is refused before any gains are changed. The ordinary finite/range
-    /// handling and backend per-joint calibration remain authoritative.
+    /// frame is refused before any gains are changed. Enforces custom-mode fall
+    /// gating and target slew limiting; ordinary finite/range handling and backend
+    /// per-joint calibration remain authoritative.
     pub fn apply_custom(
         &mut self,
         command: crate::controller::Command,
@@ -460,15 +506,66 @@ impl<T: RobotIo> Safety<T> {
         {
             return Err(IoError::Bus("invalid custom controller command".into()));
         }
+
+        // Fall gate (custom modes only): hold without changing gains while fallen.
+        if self.fallen {
+            self.runs.fall += 1;
+            if LimitRuns::worth_logging(self.runs.fall) {
+                tracing::warn!(
+                    tripped = self.runs.fall,
+                    "custom mode gated by fall — holding pose"
+                );
+            }
+            let mut applied = self.apply(hold, hold, running_gain)?;
+            applied.limits.push(Limit::Fall);
+            if hold.iter().all(|v| v.is_finite()) {
+                self.custom_last_applied = Some(hold.map(|v| v.clamp(ACTUATOR_MIN, ACTUATOR_MAX)));
+            }
+            return Ok(applied);
+        }
+        self.runs.fall = 0;
+
         let gains = std::array::from_fn(|i| command.joints[i].gains);
+        let mut targets = std::array::from_fn(|i| command.joints[i].position_rad);
+
+        // Target slew limit (custom modes only).
+        let mut slewed_any = false;
+        if let Some(prev) = self.custom_last_applied {
+            let max_step = self.custom_max_step_rad;
+            for (target, last) in targets.iter_mut().zip(prev) {
+                let bounded = last + (*target - last).clamp(-max_step, max_step);
+                if (bounded - *target).abs() > 0.0 {
+                    slewed_any = true;
+                    *target = bounded;
+                }
+            }
+        }
+        if slewed_any {
+            self.runs.slew += 1;
+            if LimitRuns::worth_logging(self.runs.slew) {
+                tracing::warn!(
+                    tripped = self.runs.slew,
+                    max_step_rad = self.custom_max_step_rad,
+                    "custom targets slew-limited"
+                );
+            }
+        } else {
+            self.runs.slew = 0;
+        }
+
         self.io.set_joint_gains(&gains)?;
-        let targets = std::array::from_fn(|i| command.joints[i].position_rad);
-        self.apply(targets, hold, running_gain)
+        let mut applied = self.apply(targets, hold, running_gain)?;
+        if slewed_any {
+            applied.limits.push(Limit::Slew);
+        }
+        self.custom_last_applied = Some(targets.map(|v| v.clamp(ACTUATOR_MIN, ACTUATOR_MAX)));
+        Ok(applied)
     }
 
     /// Restore the backend's normal profile before handing control back to the
     /// built-in controller. Errors must prevent subsequent custom-mode exit goals.
     pub fn restore_joint_gains(&mut self) -> Result<(), IoError> {
+        self.custom_last_applied = None;
         self.io.restore_joint_gains()
     }
 
@@ -975,6 +1072,61 @@ mod tests {
             s.read_joint_gains().unwrap()[3].kp,
             crate::deployment::firmware_p()
         );
+    }
+
+    #[test]
+    fn custom_slew_and_fall_gate_protect_custom_modes_without_affecting_builtin_apply() {
+        use crate::controller::{Command as JointCommand, Gains, JointCommand as Joint};
+        let mut s = safety();
+        s.set_custom_max_step_rad(0.1).unwrap();
+        s.reset_custom_slew(Some([0.0; NUM_JOINTS]));
+        let gains = Gains {
+            kp: 5,
+            kd: 0,
+            torque_limit: 1000,
+        };
+        let mut cmd = JointCommand {
+            joints: [Joint {
+                position_rad: 0.5,
+                gains,
+            }; NUM_JOINTS],
+        };
+        let applied = s.apply_custom(cmd, [0.0; NUM_JOINTS], gain()).unwrap();
+        assert!(applied.limited_by(Limit::Slew));
+        assert!((s.io().last_written.unwrap().positions[0] - 0.1).abs() < 1e-12);
+        assert!((s.last_custom_targets().unwrap()[0] - 0.1).abs() < 1e-12);
+
+        // Next tick advances by another 0.1 rad.
+        let applied = s.apply_custom(cmd, [0.0; NUM_JOINTS], gain()).unwrap();
+        assert!(applied.limited_by(Limit::Slew));
+        assert!((s.io().last_written.unwrap().positions[0] - 0.2).abs() < 1e-12);
+
+        // Trip fall detector past debounce.
+        let fallen_sensors = Sensors {
+            imu: ImuData {
+                gravity: [0.0, 0.0, 0.0],
+                ..ImuData::default()
+            },
+            ..Sensors::default()
+        };
+        s.observe(&fallen_sensors, Duration::from_millis(300));
+        assert!(s.fallen());
+
+        // Custom mode is gated by fall and does not change gains.
+        let writes_before = s.io().joint_gain_rows_written;
+        cmd.joints[0].gains.kp = 12;
+        cmd.joints[0].position_rad = 1.0;
+        let hold = [0.2; NUM_JOINTS];
+        let applied = s.apply_custom(cmd, hold, gain()).unwrap();
+        assert!(applied.limited_by(Limit::Fall));
+        assert_eq!(s.io().joint_gain_rows_written, writes_before);
+        assert!((s.io().last_written.unwrap().positions[0] - 0.2).abs() < 1e-12);
+
+        // Upstream `apply()` remains unchanged: no fall gate, no slew limit.
+        let applied = s.apply([1.0; NUM_JOINTS], hold, gain()).unwrap();
+        assert!(!applied.limited_by(Limit::Fall));
+        assert!(!applied.limited_by(Limit::Slew));
+        assert!((s.io().last_written.unwrap().positions[0] - 1.0).abs() < 1e-12);
     }
 
     #[test]

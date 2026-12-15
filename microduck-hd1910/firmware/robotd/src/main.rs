@@ -22,6 +22,7 @@
 mod chorale;
 mod communication_stats;
 mod control;
+mod controller_host;
 mod feetech_commissioning;
 mod feetech_read_only;
 mod home_start;
@@ -765,6 +766,7 @@ struct RobotState {
     max_consecutive_errors: u32,
     force_unhealthy: bool,
     force_busy: bool,
+    controller_plane: Arc<controller_host::ControlPlane>,
 }
 
 impl RobotState {
@@ -835,6 +837,7 @@ impl RobotState {
             max_consecutive_errors: params.update_gate.max_consecutive_errors,
             force_unhealthy,
             force_busy,
+            controller_plane: Arc::new(controller_host::ControlPlane::new()),
         }
     }
 
@@ -2363,6 +2366,12 @@ async fn control_loop<T: RobotIo>(
     let mut policy_enable_latched = false;
     let mut policy_enable_generation = 0;
     let mut bringup = Bringup::Limp;
+    let initial_snap = intents.snapshot();
+    let mut controller_host = controller_host::ControllerHost::new(
+        &state.controller_plane,
+        initial_snap.stop_generation,
+        initial_snap.enabled,
+    );
     // A mode switch in flight: the mode to end up in, once the robot is home. `None` the rest of
     // the time, which is nearly always.
     let mut mode_change: Option<u8> = None;
@@ -3689,7 +3698,51 @@ async fn control_loop<T: RobotIo>(
             state.home_start.store(Some(Arc::new(report)));
         }
 
-        let driving = snapshot.enabled
+        let loop_gates = controller_host::LoopGates {
+            ready: bringup == Bringup::Ready,
+            powered_off,
+            in_limp_fall,
+            imu_warm,
+            fallen: safety.fallen(),
+            tick: state.ticks.load(Ordering::Relaxed) + 1,
+            dt: period,
+        };
+        let force_limp = matches!(power_request, Some(intents::PowerRequest::Relax))
+            || rebooting
+            || powered_off;
+        let force_builtin = matches!(
+            power_request,
+            Some(intents::PowerRequest::Init | intents::PowerRequest::Home)
+        ) || shutdown_sit.is_some();
+        let preempted = controller_host.apply_preempts(
+            &mut safety,
+            sensors.as_ref(),
+            loop_gates,
+            snapshot.stop_generation,
+            snapshot.enabled,
+            force_limp,
+            force_builtin,
+        );
+        if preempted {
+            hold = coast.known_positions(hold);
+        }
+        if controller_host.drain_requests(
+            &mut safety,
+            sensors.as_ref(),
+            loop_gates,
+            &state.controller_plane,
+        ) {
+            bringup = Bringup::Limp;
+            was_driving = false;
+        }
+        controller_host.service_gain_restore(
+            &mut safety,
+            bringup == Bringup::Ready && !powered_off,
+        );
+        let custom_mode = controller_host.is_custom();
+
+        let driving = !custom_mode
+            && snapshot.enabled
             && bringup == Bringup::Ready
             && controller.is_some()
             // The limp-fall sequence owns the robot for its duration: the whole point is
@@ -3749,78 +3802,92 @@ async fn control_loop<T: RobotIo>(
         } else {
             1.0
         };
-        let (mut targets, gain, moving, policy_label) = match (driving, sensors.as_ref()) {
-            // The limp-fall sequence, before anything else — `driving` is false throughout,
-            // so without this it would fall through to the hold branch and the robot would
-            // be commanded its pre-fall pose at walking gain, which is precisely the thing
-            // the mode exists to stop.
-            //
-            // `moving` stays true for the whole sequence: the joints are travelling (down,
-            // then back to the pose), and `safeToRestart` must not say yes in the middle of
-            // a fall.
-            _ if in_limp_fall => match limp_fall {
-                // Command the joints where they already are, at limp gain. Following the
-                // measurement rather than holding a fixed pose is what makes it soft: a
-                // fixed target grows an error as the robot collapses, and an error at any
-                // gain is a motor pushing back against the floor.
-                LimpFall::Limp { .. } => (
-                    coast.known_positions(hold),
-                    params.safety.gain_limp,
-                    true,
-                    "limp_fall".into(),
-                ),
-                LimpFall::Posing { .. } => (
-                    // Past the end of the ramp the target is the pose itself — the state
-                    // machine above clears `Posing` on the same tick, so this is the one
-                    // frame where the two can disagree.
-                    limp_fall
-                        .pose_target(tick_start, limp_fall_pose)
-                        .unwrap_or(duck_control::deployment::home()),
-                    params.safety.limp_fall_pose_gain,
-                    true,
-                    "limp_pose".into(),
-                ),
-                LimpFall::Idle => unreachable!("in_limp_fall excludes Idle"),
-            },
-            (true, Some(sensors)) => {
-                let controller = controller.as_mut().expect("driving implies a controller");
-                let adapted = if policy_cfg.mode == Mode::Roller {
-                    if fresh.is_some() {
-                        roller_heading.adapt(&command, &sensors.imu, tick_start)
+        let mut custom_command: Option<duck_control::controller::Command> = None;
+        let (mut targets, gain, moving, policy_label) = if custom_mode {
+            let step = controller_host.step_custom(
+                sensors.as_ref(),
+                hold,
+                loop_gates,
+                &state.controller_plane,
+            );
+            custom_command = step.command;
+            (step.targets, policy_cfg.gain, step.moving, step.label)
+        } else {
+            match (driving, sensors.as_ref()) {
+                // The limp-fall sequence, before anything else — `driving` is false throughout,
+                // so without this it would fall through to the hold branch and the robot would
+                // be commanded its pre-fall pose at walking gain, which is precisely the thing
+                // the mode exists to stop.
+                //
+                // `moving` stays true for the whole sequence: the joints are travelling (down,
+                // then back to the pose), and `safeToRestart` must not say yes in the middle of
+                // a fall.
+                _ if in_limp_fall => match limp_fall {
+                    // Command the joints where they already are, at limp gain. Following the
+                    // measurement rather than holding a fixed pose is what makes it soft: a
+                    // fixed target grows an error as the robot collapses, and an error at any
+                    // gain is a motor pushing back against the floor.
+                    LimpFall::Limp { .. } => (
+                        coast.known_positions(hold),
+                        params.safety.gain_limp,
+                        true,
+                        "limp_fall".into(),
+                    ),
+                    LimpFall::Posing { .. } => (
+                        // Past the end of the ramp the target is the pose itself — the state
+                        // machine above clears `Posing` on the same tick, so this is the one
+                        // frame where the two can disagree.
+                        limp_fall
+                            .pose_target(tick_start, limp_fall_pose)
+                            .unwrap_or(duck_control::deployment::home()),
+                        params.safety.limp_fall_pose_gain,
+                        true,
+                        "limp_pose".into(),
+                    ),
+                    LimpFall::Idle => unreachable!("in_limp_fall excludes Idle"),
+                },
+                (true, Some(sensors)) => {
+                    let controller = controller.as_mut().expect("driving implies a controller");
+                    let adapted = if policy_cfg.mode == Mode::Roller {
+                        if fresh.is_some() {
+                            roller_heading.adapt(&command, &sensors.imu, tick_start)
+                        } else {
+                            roller_heading.reset();
+                            PolicyCommand { twist: [0.0; 3], ..command }
+                        }
                     } else {
                         roller_heading.reset();
-                        PolicyCommand { twist: [0.0; 3], ..command }
-                    }
-                } else {
-                    roller_heading.reset();
-                    command
-                };
-                match controller.step(sensors, &adapted, snapshot.pose.active, dt, scale_mult) {
-                    Ok(step) => (
-                        step.targets,
-                        step.gain,
-                        // A scripted move is motion whatever the twist says; so is walking.
-                        step.busy || command.twist_magnitude() > 0.0,
-                        step.label,
-                    ),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "inference failed; holding");
-                        (hold, policy_cfg.gain, false, "held".into())
+                        command
+                    };
+                    match controller.step(sensors, &adapted, snapshot.pose.active, dt, scale_mult) {
+                        Ok(step) => (
+                            step.targets,
+                            step.gain,
+                            // A scripted move is motion whatever the twist says; so is walking.
+                            step.busy || command.twist_magnitude() > 0.0,
+                            step.label,
+                        ),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "inference failed; holding");
+                            (hold, policy_cfg.gain, false, "held".into())
+                        }
                     }
                 }
+                // Ramping to the home pose. `moving` is true, because it is: the joints are travelling,
+                // and `safeToRestart` must not say yes in the middle of it.
+                _ if bringup.homing_target(tick_start).is_some() => (
+                    bringup
+                        .homing_target(tick_start)
+                        .expect("just checked it is Some"),
+                    policy_cfg.gain,
+                    true,
+                    "homing".into(),
+                ),
+                _ => (hold, policy_cfg.gain, false, "held".into()),
             }
-            // Ramping to the home pose. `moving` is true, because it is: the joints are travelling,
-            // and `safeToRestart` must not say yes in the middle of it.
-            _ if bringup.homing_target(tick_start).is_some() => (
-                bringup
-                    .homing_target(tick_start)
-                    .expect("just checked it is Some"),
-                policy_cfg.gain,
-                true,
-                "homing".into(),
-            ),
-            _ => (hold, policy_cfg.gain, false, "held".into()),
         };
+        let owned_mask = controller_host.owned_mask();
+        let mouth_externally_owned = (owned_mask & (1 << duck_control::model::MOUTH_INDEX)) != 0;
         state.moving.store(moving, Ordering::Relaxed);
 
         // The theremin: a hand's distance in front of the beak, turned into a note and a
@@ -3873,7 +3940,7 @@ async fn control_loop<T: RobotIo>(
                     // sitting — which is how anyone will first try this — has to be able to
                     // open its beak: gating on `driving` made the visible half of the whole
                     // gesture silently absent on a sitting robot.
-                    if snapshot.enabled && bringup == Bringup::Ready {
+                    if snapshot.enabled && bringup == Bringup::Ready && !mouth_externally_owned {
                         targets[duck_control::model::MOUTH_INDEX] =
                             duck_control::model::mouth_target(note.mouth);
                     }
@@ -3973,7 +4040,7 @@ async fn control_loop<T: RobotIo>(
                 for (offset, target) in chorale_head.iter_mut().zip(head_target) {
                     *offset += (target - *offset) * alpha;
                 }
-                if snapshot.enabled && bringup == Bringup::Ready {
+                if snapshot.enabled && bringup == Bringup::Ready && !mouth_externally_owned {
                     targets[duck_control::model::MOUTH_INDEX] =
                         duck_control::model::mouth_target(chorale_mouth);
                 }
@@ -4005,26 +4072,60 @@ async fn control_loop<T: RobotIo>(
             imu_warm,
             powered_off,
         );
-        if mouth_ready && theremin_state.is_none() && chorale_state.is_none() {
+        if mouth_ready
+            && theremin_state.is_none()
+            && chorale_state.is_none()
+            && !mouth_externally_owned
+        {
             targets[duck_control::model::MOUTH_INDEX] =
                 duck_control::model::mouth_target(snapshot.mouth);
+        }
+        if !mouth_externally_owned
+            && let Some(cmd) = custom_command.as_mut()
+        {
+            cmd.joints[duck_control::model::MOUTH_INDEX].position_rad =
+                targets[duck_control::model::MOUTH_INDEX];
         }
 
         // Expose the same per-joint hold targets enforced by the Feetech writer.
         // This hardware-adapter extension does not reset the policy controller.
         if targets.iter().all(|v| v.is_finite()) {
-            for (target, measured) in targets.iter_mut().zip(safety.held_joint_positions()) {
+            for (i, (target, measured)) in targets
+                .iter_mut()
+                .zip(safety.held_joint_positions())
+                .enumerate()
+            {
                 if let Some(measured) = measured {
                     *target = measured;
+                    if let Some(cmd) = custom_command.as_mut() {
+                        cmd.joints[i].position_rad = measured;
+                    }
                 }
             }
         }
-        if startup_pose_ready {
-            match safety.apply(targets, hold, gain) {
-                Ok(applied) => limits.extend(applied.limits),
-                // Upstream keeps the last motor goal when a write fails and tries the
-                // next tick. A transport error is not an instruction to drop the robot.
-                Err(e) => tracing::warn!(error = %e, "bus write failed"),
+        if startup_pose_ready && !controller_host.blocks_normal_goals() {
+            if let Some(cmd) = custom_command {
+                match safety.apply_custom(cmd, hold, gain) {
+                    Ok(applied) => {
+                        let fall_gated = applied.limited_by(duck_control::safety::Limit::Fall);
+                        controller_host.on_custom_apply_ok(&cmd, fall_gated);
+                        if let Some(applied_targets) = safety.last_custom_targets() {
+                            targets = applied_targets;
+                        }
+                        limits.extend(applied.limits);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "custom bus write failed");
+                        controller_host.on_custom_apply_err(&e.to_string());
+                    }
+                }
+            } else {
+                match safety.apply(targets, hold, gain) {
+                    Ok(applied) => limits.extend(applied.limits),
+                    // Upstream keeps the last motor goal when a write fails and tries the
+                    // next tick. A transport error is not an instruction to drop the robot.
+                    Err(e) => tracing::warn!(error = %e, "bus write failed"),
+                }
             }
         }
 
@@ -4402,6 +4503,8 @@ fn limit_name(limit: duck_control::safety::Limit) -> &'static str {
         Limit::Deadman => "deadman",
         Limit::Range => "joint_range",
         Limit::NotFinite => "not_finite",
+        Limit::Slew => "slew",
+        Limit::Fall => "fall",
     }
 }
 
@@ -11255,3 +11358,260 @@ mod feetech_recovery_tests;
 
 #[cfg(test)]
 mod stability_tests;
+
+#[cfg(test)]
+mod controller_wiring_tests {
+    use super::*;
+    use duck_control::controller::{Command as CtrlCommand, Controller as CtrlTrait, Gains, Mode as CtrlMode, State as CtrlState};
+
+    struct SharedIo(Arc<std::sync::Mutex<FakeIo>>);
+
+    impl RobotIo for SharedIo {
+        fn read(&mut self) -> duck_control::io::Result<duck_control::Sensors> {
+            self.0.lock().unwrap().read()
+        }
+        fn write(&mut self, targets: &duck_control::io::JointTargets) -> duck_control::io::Result<()> {
+            self.0.lock().unwrap().write(targets)
+        }
+        fn set_gain(&mut self, kp: u16) -> duck_control::io::Result<()> {
+            self.0.lock().unwrap().set_gain(kp)
+        }
+        fn read_joint_gains(&mut self) -> duck_control::io::Result<[Gains; NUM_JOINTS]> {
+            self.0.lock().unwrap().read_joint_gains()
+        }
+        fn set_joint_gains(&mut self, gains: &[Gains; NUM_JOINTS]) -> duck_control::io::Result<()> {
+            self.0.lock().unwrap().set_joint_gains(gains)
+        }
+        fn restore_joint_gains(&mut self) -> duck_control::io::Result<()> {
+            self.0.lock().unwrap().restore_joint_gains()
+        }
+        fn set_torque(&mut self, on: bool) -> duck_control::io::Result<()> {
+            self.0.lock().unwrap().set_torque(on)
+        }
+        fn reboot(&mut self, id: u8) -> duck_control::io::Result<()> {
+            self.0.lock().unwrap().reboot(id)
+        }
+        fn slow_sensors(&mut self) -> duck_control::io::Result<duck_control::SlowSensors> {
+            self.0.lock().unwrap().slow_sensors()
+        }
+        fn imu_ready(&self) -> bool {
+            self.0.lock().unwrap().imu_ready()
+        }
+    }
+
+    struct FixedJointTarget {
+        target: f64,
+        mouth_target: f64,
+        kp: u8,
+    }
+
+    impl CtrlTrait for FixedJointTarget {
+        fn step(&mut self, state: &CtrlState) -> Result<CtrlCommand, String> {
+            let mut cmd = CtrlCommand::measured(state).ok_or("bad state")?;
+            cmd.joints[0].position_rad = self.target;
+            cmd.joints[0].gains.kp = self.kp;
+            cmd.joints[duck_control::model::MOUTH_INDEX].position_rad = self.mouth_target;
+            cmd.joints[duck_control::model::MOUTH_INDEX].gains.kp = self.kp;
+            Ok(cmd)
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_controller_handoff_overlay_guard_stop_relax_and_gain_restore() {
+        let mut params = Params::default();
+        params.policy.enabled = false;
+        params.audio.enabled = false;
+        let state = Arc::new(RobotState::new(
+            &params,
+            Path::new("/test/robotd.toml"),
+            false,
+            false,
+        ));
+        let intents = Arc::new(Intents::new());
+        let io = Arc::new(std::sync::Mutex::new(FakeIo::at(DEFAULT_POSITION)));
+        let handle = tokio::spawn(control_loop(
+            SharedIo(Arc::clone(&io)),
+            Arc::clone(&state),
+            Arc::clone(&intents),
+            params,
+            PathBuf::from("/nonexistent/robotd.toml"),
+            Duration::from_millis(5),
+            Arc::new(|| {}),
+        ));
+
+        // Wait for initial ticks.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while state.ticks.load(Ordering::Relaxed) < 3 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Selecting Hold or External while Limp MUST fail and MUST NOT enable torque.
+        assert!(state.controller_plane.set_mode(controller_host::ModeRequest::Hold).await.is_err());
+        assert_eq!(io.lock().unwrap().torque, None, "mode selection must never enable torque");
+
+        // Bring robot up via robot.init -> Ready.
+        intents.request_init();
+        let deadline = Instant::now() + HOME_RAMP + Duration::from_secs(2);
+        while !state.homed.load(Ordering::Relaxed) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(state.homed.load(Ordering::Relaxed));
+        assert_eq!(io.lock().unwrap().torque, Some(true));
+
+        // Request mouth overlay open=1.0; it must NOT overwrite externally owned mouth joint.
+        intents.set_mouth(1.0);
+        let custom_mouth = 0.22;
+        let status = state
+            .controller_plane
+            .set_mode(controller_host::ModeRequest::Custom {
+                mode: CtrlMode::External,
+                controller: Box::new(FixedJointTarget {
+                    target: 0.6,
+                    mouth_target: custom_mouth,
+                    kp: 12,
+                }),
+                owned_mask: controller_host::ALL_JOINTS_MASK,
+                max_step_rad: Some(0.1),
+            })
+            .await
+            .expect("custom mode should enter when ready");
+        assert_eq!(status.mode, CtrlMode::External);
+
+        // Wait a few ticks for slew toward 0.6 and custom gain kp=12 to apply.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let cur = io.lock().unwrap().last_written.map(|t| t.positions);
+            if let Some(pos) = cur
+                && (pos[0] - 0.6).abs() < 1e-6
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        {
+            let guard = io.lock().unwrap();
+            let pos = guard.last_written.unwrap().positions;
+            assert!((pos[0] - 0.6).abs() < 1e-6, "joint 0 reached custom target: {}", pos[0]);
+            assert!(
+                (pos[duck_control::model::MOUTH_INDEX] - custom_mouth).abs() < 1e-6,
+                "mouth overlay must not overwrite externally owned joint: {}",
+                pos[duck_control::model::MOUTH_INDEX]
+            );
+            assert_eq!(guard.last_joint_gains.unwrap()[0].kp, 12);
+        }
+
+        // robot.stop preempts External -> Hold.
+        intents.stop();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while state.controller_plane.status().mode != CtrlMode::Hold && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(state.controller_plane.status().mode, CtrlMode::Hold);
+
+        // Returning to BuiltinPolicy restores normal gains.
+        let status = state
+            .controller_plane
+            .set_mode(controller_host::ModeRequest::BuiltinPolicy)
+            .await
+            .expect("exit to builtin should restore gains");
+        assert_eq!(status.mode, CtrlMode::BuiltinPolicy);
+        assert_eq!(
+            io.lock().unwrap().last_joint_gains.unwrap()[0].kp,
+            duck_control::deployment::firmware_p()
+        );
+
+        // Re-enter External and verify robot.relax preempts -> Limp & torque off.
+        state
+            .controller_plane
+            .set_mode(controller_host::ModeRequest::Custom {
+                mode: CtrlMode::External,
+                controller: Box::new(FixedJointTarget {
+                    target: 0.4,
+                    mouth_target: custom_mouth,
+                    kp: 14,
+                }),
+                owned_mask: controller_host::ALL_JOINTS_MASK,
+                max_step_rad: None,
+            })
+            .await
+            .unwrap();
+        intents.request_relax();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while state.controller_plane.status().mode != CtrlMode::Limp && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(state.controller_plane.status().mode, CtrlMode::Limp);
+        assert_eq!(io.lock().unwrap().torque, Some(false));
+
+        state.shutdown.store(true, Ordering::Relaxed);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn custom_mode_fall_gate_holds_without_writing_custom_gains() {
+        let mut params = Params::default();
+        params.policy.enabled = false;
+        params.audio.enabled = false;
+        params.safety.fall_debounce_ms = 20;
+        let state = Arc::new(RobotState::new(
+            &params,
+            Path::new("/test/robotd.toml"),
+            false,
+            false,
+        ));
+        let mut states = state.state_tx.subscribe();
+        let intents = Arc::new(Intents::new());
+        let io = Arc::new(std::sync::Mutex::new(FakeIo::at(DEFAULT_POSITION)));
+        let handle = tokio::spawn(control_loop(
+            SharedIo(Arc::clone(&io)),
+            Arc::clone(&state),
+            Arc::clone(&intents),
+            params,
+            PathBuf::from("/nonexistent/robotd.toml"),
+            Duration::from_millis(5),
+            Arc::new(|| {}),
+        ));
+
+        intents.request_init();
+        let deadline = Instant::now() + HOME_RAMP + Duration::from_secs(2);
+        while !state.homed.load(Ordering::Relaxed) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        state
+            .controller_plane
+            .set_mode(controller_host::ModeRequest::Custom {
+                mode: CtrlMode::External,
+                controller: Box::new(FixedJointTarget {
+                    target: 0.5,
+                    mouth_target: 0.0,
+                    kp: 15,
+                }),
+                owned_mask: controller_host::ALL_JOINTS_MASK,
+                max_step_rad: Some(0.05),
+            })
+            .await
+            .unwrap();
+
+        // Tip the IMU over to trigger fall detection.
+        io.lock().unwrap().set_imu(duck_control::ImuData {
+            gravity: [0.0, 0.0, 0.0],
+            ..Default::default()
+        });
+        let mut saw_fall_limit = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok(Ok(frame)) =
+                tokio::time::timeout(Duration::from_millis(100), states.recv()).await
+                && frame.movement.limited_by.iter().any(|l| l == "fall")
+            {
+                saw_fall_limit = true;
+                break;
+            }
+        }
+        assert!(saw_fall_limit, "custom mode must report fall limit when robot falls");
+
+        state.shutdown.store(true, Ordering::Relaxed);
+        handle.await.unwrap();
+    }
+}

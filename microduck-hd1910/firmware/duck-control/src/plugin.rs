@@ -98,6 +98,11 @@ pub struct Plugin {
     initialized: bool,
     budget: Option<Duration>,
 }
+
+// SAFETY: `Plugin` has exclusive ownership of its opaque `context` pointer and
+// mapped `Library`, never exposes concurrent `&self` access to `context` (`!Sync`),
+// and is only moved into the single control-loop owner that calls `init`/`step`/`destroy`.
+unsafe impl Send for Plugin {}
 impl Plugin {
     /// Load and validate a trusted native library. Loading executes native code.
     ///
