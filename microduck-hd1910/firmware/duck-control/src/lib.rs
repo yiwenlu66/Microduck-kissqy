@@ -24,6 +24,7 @@ pub mod lsm6dsv16x;
 pub mod model;
 pub mod obs;
 pub mod policy;
+pub mod plugin;
 pub mod safety;
 /// A robot in MuJoCo, over TCP — the backend `robotd-design.md` §9 deferred.
 pub mod sim;
