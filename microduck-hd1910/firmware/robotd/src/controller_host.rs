@@ -1,25 +1,38 @@
-//! Control-thread controller manager and control-plane mailbox.
+//! Control-thread controller manager, external lease/SHM arbitration, and
+//! non-blocking control-plane mailbox.
 //!
-//! Owns [`duck_control::controller::Manager`], mode transitions, bumpless handoff,
-//! gain restoration, and custom-mode preemption. Never owns [`RobotIo`] directly:
-//! every bus read/write passes through [`Safety`] in `control_loop`.
-
-#![allow(dead_code)]
+//! Owns [`duck_control::controller::Manager`], [`duck_control::lease::LeaseBook`],
+//! per-lease [`crate::shm::CmdShm`] mappings, bumpless handoff, gain restoration,
+//! and custom-mode preemption. Never owns [`RobotIo`] directly: every bus
+//! read/write passes through [`Safety`] in `control_loop`.
 
 use std::borrow::Cow;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
-use std::time::Duration;
+use std::os::fd::OwnedFd;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
-use duck_control::controller::{Command, Controller, Gains, Manager, Mode, State};
+use duck_control::controller::{Command, Controller, Gains, JointCommand, Manager, Mode, State};
 use duck_control::io::{RobotIo, Sensors};
+use duck_control::lease::{LeaseBook, Token};
 use duck_control::model::NUM_JOINTS;
 use duck_control::safety::{DEFAULT_CUSTOM_MAX_STEP_RAD, Safety};
+use duck_ipc_proto as proto;
 use tokio::sync::{mpsc, oneshot};
+
+use crate::shm::{
+    CmdShm, FEATURE_LOCKSTEP, FEATURE_MEASURES_LOAD, FEATURE_MEASURES_VELOCITY,
+    FEATURE_PER_JOINT_GAINS, SHM_ABI_VERSION, STATE_FLAG_CUSTOM_ACTIVE, STATE_FLAG_FALLEN,
+    STATE_FLAG_IMU_READY, STATE_FLAG_LOCKSTEP_WAITING, STATE_FLAG_READY, STATE_FLAG_SENSORS_FRESH,
+    STATE_FLAG_TORQUE_ON, StateShm, decode_token, encode_token, random_token, random_u64,
+};
 
 pub const ALL_JOINTS_MASK: u32 = (1u32 << NUM_JOINTS) - 1;
 const CONTROL_PLANE_CAPACITY: usize = 64;
+const DEFAULT_MAX_AGE_TICKS: u64 = 5;
+const DEFAULT_LOCKSTEP_DEADLINE_US: u64 = 4_000;
 
 fn mode_to_u8(mode: Mode) -> u8 {
     match mode {
@@ -52,12 +65,43 @@ pub fn mode_wire_name(mode: Mode) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncMode {
+    LatestWins,
+    Lockstep { deadline: Duration },
+}
+
+impl SyncMode {
+    pub fn parse(mode: Option<&str>, deadline_us: Option<u64>) -> Result<Self, String> {
+        match mode.unwrap_or("latest") {
+            "latest" | "latest-wins" => Ok(Self::LatestWins),
+            "lockstep" => {
+                let us = deadline_us.unwrap_or(DEFAULT_LOCKSTEP_DEADLINE_US);
+                if us == 0 || us > 50_000 {
+                    return Err("lockstep_deadline_us must be in 1..=50000".into());
+                }
+                Ok(Self::Lockstep {
+                    deadline: Duration::from_micros(us),
+                })
+            }
+            other => Err(format!(
+                "unknown sync_mode {other:?}; expected \"latest\" or \"lockstep\""
+            )),
+        }
+    }
+}
+
 /// Mode transition requested by an IPC handler or internal test harness.
 pub enum ModeRequest {
     Limp,
     Hold,
     BuiltinPolicy,
-    /// Inject a ready-to-run controller implementation (plugin or external adapter).
+    External {
+        max_step_rad: Option<f64>,
+        sync_mode: Option<SyncMode>,
+    },
+    /// Inject a ready-to-run controller implementation (plugin or test harness).
+    #[allow(dead_code)]
     Custom {
         mode: Mode,
         controller: Box<dyn Controller + Send>,
@@ -74,10 +118,41 @@ pub struct ModeStatus {
     pub last_error: Option<String>,
 }
 
+pub struct ClaimOutcome {
+    pub result: proto::ControllerClaimResult,
+    pub cmd_fd: Option<OwnedFd>,
+}
+
 pub enum ControlRequest {
     SetMode {
         request: ModeRequest,
         reply: oneshot::Sender<Result<ModeStatus, String>>,
+    },
+    Claim {
+        params: proto::ControllerClaimParams,
+        reply: oneshot::Sender<ClaimOutcome>,
+    },
+    Renew {
+        params: proto::ControllerRenewParams,
+        reply: oneshot::Sender<proto::ControllerRenewResult>,
+    },
+    Release {
+        token: String,
+        reply: oneshot::Sender<proto::ControllerReleaseResult>,
+    },
+    ReleaseTokens {
+        tokens: Vec<String>,
+    },
+    SetLoopRate {
+        params: proto::ControllerSetLoopRateParams,
+        reply: oneshot::Sender<proto::ControllerLoopRateResult>,
+    },
+    RecorderStart {
+        params: proto::ControllerRecorderStartParams,
+        reply: oneshot::Sender<proto::ControllerRecorderResult>,
+    },
+    RecorderStop {
+        reply: oneshot::Sender<proto::ControllerRecorderResult>,
     },
 }
 
@@ -86,25 +161,49 @@ pub enum ControlRequest {
 pub struct ControlPlane {
     tx: mpsc::Sender<ControlRequest>,
     rx: Mutex<Option<mpsc::Receiver<ControlRequest>>>,
+    state_shm: Arc<StateShm>,
     mode: AtomicU8,
     owned_mask: AtomicU32,
+    state_generation: AtomicU64,
     last_error: ArcSwapOption<String>,
 }
 
 impl ControlPlane {
-    pub fn new() -> Self {
+    pub fn new(period_ns: u64, state_path: Option<PathBuf>) -> Self {
+        let instance_id = random_u64();
+        let default_path = std::env::temp_dir().join(format!(
+            "robotd-state-{}-{instance_id:016x}.shm",
+            std::process::id()
+        ));
+        let chosen = state_path.unwrap_or_else(|| default_path.clone());
+        let initial_features = FEATURE_LOCKSTEP | FEATURE_PER_JOINT_GAINS;
+        let state_shm = StateShm::create(chosen, instance_id, period_ns, initial_features)
+            .or_else(|e| {
+                tracing::warn!(
+                    error = %e,
+                    "failed to create state shm at preferred path; falling back to temp dir"
+                );
+                StateShm::create(default_path, instance_id, period_ns, initial_features)
+            })
+            .expect("failed to create shared-memory state region");
         let (tx, rx) = mpsc::channel(CONTROL_PLANE_CAPACITY);
         Self {
             tx,
             rx: Mutex::new(Some(rx)),
+            state_shm: Arc::new(state_shm),
             mode: AtomicU8::new(mode_to_u8(Mode::Limp)),
             owned_mask: AtomicU32::new(0),
+            state_generation: AtomicU64::new(1),
             last_error: ArcSwapOption::empty(),
         }
     }
 
     pub fn take_receiver(&self) -> Option<mpsc::Receiver<ControlRequest>> {
         self.rx.lock().ok().and_then(|mut slot| slot.take())
+    }
+
+    pub fn state_shm(&self) -> &Arc<StateShm> {
+        &self.state_shm
     }
 
     pub fn status(&self) -> ModeStatus {
@@ -119,11 +218,40 @@ impl ControlPlane {
         }
     }
 
+    pub fn layout(&self) -> proto::ControllerLayoutResult {
+        let st = self.status();
+        proto::ControllerLayoutResult {
+            abi_version: SHM_ABI_VERSION,
+            instance_id: self.state_shm.instance_id(),
+            state_path: self.state_shm.path().to_string_lossy().into_owned(),
+            state_size: self.state_shm.region_size(),
+            cmd_size: std::mem::size_of::<crate::shm::CmdRegion>() as u32,
+            joint_count: NUM_JOINTS as u32,
+            joint_names: duck_control::model::JOINT_NAMES
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            feature_flags: self.state_shm.feature_flags(),
+            period_ns: self.state_shm.period_ns(),
+            mode: mode_wire_name(st.mode).to_owned(),
+            owned_mask: st.owned_mask,
+            last_error: st.last_error,
+        }
+    }
+
     fn publish_status(&self, mode: Mode, owned_mask: u32, last_error: Option<&str>) {
         self.mode.store(mode_to_u8(mode), Ordering::Relaxed);
         self.owned_mask.store(owned_mask, Ordering::Relaxed);
         self.last_error
-            .store(last_error.map(|s| std::sync::Arc::new(s.to_owned())));
+            .store(last_error.map(|s| Arc::new(s.to_owned())));
+    }
+
+    fn bump_generation(&self) -> u64 {
+        self.state_generation.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.state_generation.load(Ordering::Relaxed)
     }
 
     pub async fn set_mode(&self, request: ModeRequest) -> Result<ModeStatus, String> {
@@ -138,6 +266,509 @@ impl ControlPlane {
             .await
             .map_err(|_| "control thread timed out handling mode request".to_owned())?
             .map_err(|_| "control thread dropped mode request".to_owned())?
+    }
+
+    pub async fn claim(&self, params: proto::ControllerClaimParams) -> ClaimOutcome {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if let Err(e) = self.tx.try_send(ControlRequest::Claim {
+            params,
+            reply: reply_tx,
+        }) {
+            return ClaimOutcome {
+                result: proto::ControllerClaimResult {
+                    accepted: false,
+                    reason: Some(format!("control plane busy or stopped: {e}")),
+                    token: None,
+                    lease_generation: None,
+                    mask: 0,
+                    cmd_size: std::mem::size_of::<crate::shm::CmdRegion>() as u32,
+                    expires_tick: 0,
+                },
+                cmd_fd: None,
+            };
+        }
+        match tokio::time::timeout(Duration::from_millis(500), reply_rx).await {
+            Ok(Ok(outcome)) => outcome,
+            _ => ClaimOutcome {
+                result: proto::ControllerClaimResult {
+                    accepted: false,
+                    reason: Some("control thread timed out handling claim".into()),
+                    token: None,
+                    lease_generation: None,
+                    mask: 0,
+                    cmd_size: std::mem::size_of::<crate::shm::CmdRegion>() as u32,
+                    expires_tick: 0,
+                },
+                cmd_fd: None,
+            },
+        }
+    }
+
+    pub async fn renew(&self, params: proto::ControllerRenewParams) -> proto::ControllerRenewResult {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if let Err(e) = self.tx.try_send(ControlRequest::Renew {
+            params,
+            reply: reply_tx,
+        }) {
+            return proto::ControllerRenewResult {
+                accepted: false,
+                reason: Some(format!("control plane busy or stopped: {e}")),
+                expires_tick: 0,
+            };
+        }
+        match tokio::time::timeout(Duration::from_millis(500), reply_rx).await {
+            Ok(Ok(res)) => res,
+            _ => proto::ControllerRenewResult {
+                accepted: false,
+                reason: Some("control thread timed out handling renew".into()),
+                expires_tick: 0,
+            },
+        }
+    }
+
+    pub async fn release(&self, token: String) -> proto::ControllerReleaseResult {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if let Err(e) = self.tx.try_send(ControlRequest::Release {
+            token,
+            reply: reply_tx,
+        }) {
+            return proto::ControllerReleaseResult {
+                accepted: false,
+                released_mask: 0,
+                reason: Some(format!("control plane busy or stopped: {e}")),
+            };
+        }
+        match tokio::time::timeout(Duration::from_millis(500), reply_rx).await {
+            Ok(Ok(res)) => res,
+            _ => proto::ControllerReleaseResult {
+                accepted: false,
+                released_mask: 0,
+                reason: Some("control thread timed out handling release".into()),
+            },
+        }
+    }
+
+    /// Best-effort release of all leases claimed on a Unix socket that just closed.
+    pub fn release_on_disconnect(&self, tokens: Vec<String>) {
+        if tokens.is_empty() {
+            return;
+        }
+        let _ = self.tx.try_send(ControlRequest::ReleaseTokens { tokens });
+    }
+
+    pub async fn set_loop_rate(
+        &self,
+        params: proto::ControllerSetLoopRateParams,
+    ) -> proto::ControllerLoopRateResult {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if let Err(e) = self.tx.try_send(ControlRequest::SetLoopRate {
+            params,
+            reply: reply_tx,
+        }) {
+            return proto::ControllerLoopRateResult {
+                accepted: false,
+                hz: 1e9 / self.state_shm.period_ns().max(1) as f64,
+                rt_applied: false,
+                reason: Some(format!("control plane busy or stopped: {e}")),
+            };
+        }
+        match tokio::time::timeout(Duration::from_millis(500), reply_rx).await {
+            Ok(Ok(res)) => res,
+            _ => proto::ControllerLoopRateResult {
+                accepted: false,
+                hz: 1e9 / self.state_shm.period_ns().max(1) as f64,
+                rt_applied: false,
+                reason: Some("control thread timed out handling setLoopRate".into()),
+            },
+        }
+    }
+
+    pub async fn recorder_start(
+        &self,
+        params: proto::ControllerRecorderStartParams,
+    ) -> proto::ControllerRecorderResult {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if let Err(e) = self.tx.try_send(ControlRequest::RecorderStart {
+            params,
+            reply: reply_tx,
+        }) {
+            return proto::ControllerRecorderResult {
+                accepted: false,
+                active: false,
+                path: None,
+                written: 0,
+                overruns: 0,
+                reason: Some(format!("control plane busy or stopped: {e}")),
+            };
+        }
+        match tokio::time::timeout(Duration::from_millis(500), reply_rx).await {
+            Ok(Ok(res)) => res,
+            _ => proto::ControllerRecorderResult {
+                accepted: false,
+                active: false,
+                path: None,
+                written: 0,
+                overruns: 0,
+                reason: Some("control thread timed out handling recorderStart".into()),
+            },
+        }
+    }
+
+    pub async fn recorder_stop(&self) -> proto::ControllerRecorderResult {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if let Err(e) = self
+            .tx
+            .try_send(ControlRequest::RecorderStop { reply: reply_tx })
+        {
+            return proto::ControllerRecorderResult {
+                accepted: false,
+                active: false,
+                path: None,
+                written: 0,
+                overruns: 0,
+                reason: Some(format!("control plane busy or stopped: {e}")),
+            };
+        }
+        match tokio::time::timeout(Duration::from_millis(500), reply_rx).await {
+            Ok(Ok(res)) => res,
+            _ => proto::ControllerRecorderResult {
+                accepted: false,
+                active: false,
+                path: None,
+                written: 0,
+                overruns: 0,
+                reason: Some("control thread timed out handling recorderStop".into()),
+            },
+        }
+    }
+}
+
+struct ActiveLease {
+    token: Token,
+    mask: u32,
+    lease_generation: u64,
+    expires_tick: u64,
+    max_age_ticks: u64,
+    sync_mode: SyncMode,
+    shm: CmdShm,
+    last_command_seq: Option<u64>,
+}
+
+/// Control-thread-only external lease & command-memfd arbiter.
+/// Shared via `Arc<Mutex<_>>` solely between [`ControllerHost`] and [`ExternalShmController`]
+/// on the same control thread (never contended across threads).
+struct ExternalBus {
+    book: LeaseBook,
+    leases: Vec<ActiveLease>,
+    next_generation: u64,
+    default_sync_mode: SyncMode,
+    /// Captured hold target per joint; updated once when a joint enters hold/expires/releases.
+    hold_joints: [JointCommand; NUM_JOINTS],
+    /// Joints that had a fresh valid external command on the previous tick.
+    active_mask: u32,
+}
+
+impl ExternalBus {
+    fn new() -> Self {
+        let default_joint = JointCommand {
+            position_rad: 0.0,
+            gains: Gains {
+                kp: duck_control::deployment::firmware_p(),
+                kd: 0,
+                torque_limit: 1000,
+            },
+        };
+        Self {
+            book: LeaseBook::default(),
+            leases: Vec::new(),
+            next_generation: 1,
+            default_sync_mode: SyncMode::LatestWins,
+            hold_joints: [default_joint; NUM_JOINTS],
+            active_mask: 0,
+        }
+    }
+
+    fn leased_mask(&self) -> u32 {
+        self.leases.iter().fold(0u32, |acc, l| acc | l.mask)
+    }
+
+    fn has_lockstep_leases(&self) -> bool {
+        self.leases
+            .iter()
+            .any(|l| matches!(l.sync_mode, SyncMode::Lockstep { .. }))
+    }
+
+    fn max_lockstep_deadline(&self) -> Duration {
+        self.leases
+            .iter()
+            .filter_map(|l| match l.sync_mode {
+                SyncMode::Lockstep { deadline } => Some(deadline),
+                SyncMode::LatestWins => None,
+            })
+            .max()
+            .unwrap_or(Duration::ZERO)
+    }
+
+    fn claim(
+        &mut self,
+        instance_id: u64,
+        tick: u64,
+        params: &proto::ControllerClaimParams,
+    ) -> ClaimOutcome {
+        let cmd_size = std::mem::size_of::<crate::shm::CmdRegion>() as u32;
+        let fail = |reason: String| ClaimOutcome {
+            result: proto::ControllerClaimResult {
+                accepted: false,
+                reason: Some(reason),
+                token: None,
+                lease_generation: None,
+                mask: 0,
+                cmd_size,
+                expires_tick: 0,
+            },
+            cmd_fd: None,
+        };
+
+        let sync_mode = match params.sync_mode.as_deref() {
+            Some(_) => match SyncMode::parse(params.sync_mode.as_deref(), params.lockstep_deadline_us) {
+                Ok(m) => m,
+                Err(e) => return fail(e),
+            },
+            None => self.default_sync_mode,
+        };
+        let max_age_ticks = params.max_age_ticks.unwrap_or(DEFAULT_MAX_AGE_TICKS);
+        if max_age_ticks == 0 {
+            return fail("max_age_ticks must be >= 1".into());
+        }
+        // Expire any overdue leases first so stale expired leases don't block a fresh claim.
+        self.prune_expired(tick);
+
+        let token = match random_token() {
+            Ok(t) => t,
+            Err(e) => return fail(format!("failed to generate lease token: {e}")),
+        };
+        if let Err(e) = self.book.claim(token, params.mask, tick, params.ttl_ticks) {
+            return fail(e.to_owned());
+        }
+        let lease_generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        let expires_tick = tick.saturating_add(params.ttl_ticks);
+
+        let (shm, client_fd) = match CmdShm::create(instance_id, lease_generation, token, params.mask) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = self.book.release(token);
+                return fail(format!("failed to allocate command memfd: {e}"));
+            }
+        };
+
+        self.leases.push(ActiveLease {
+            token,
+            mask: params.mask,
+            lease_generation,
+            expires_tick,
+            max_age_ticks,
+            sync_mode,
+            shm,
+            last_command_seq: None,
+        });
+
+        ClaimOutcome {
+            result: proto::ControllerClaimResult {
+                accepted: true,
+                reason: None,
+                token: Some(encode_token(&token)),
+                lease_generation: Some(lease_generation),
+                mask: params.mask,
+                cmd_size,
+                expires_tick,
+            },
+            cmd_fd: Some(client_fd),
+        }
+    }
+
+    fn renew(&mut self, tick: u64, params: &proto::ControllerRenewParams) -> proto::ControllerRenewResult {
+        let token = match decode_token(&params.token) {
+            Ok(t) => t,
+            Err(e) => {
+                return proto::ControllerRenewResult {
+                    accepted: false,
+                    reason: Some(e.to_owned()),
+                    expires_tick: 0,
+                };
+            }
+        };
+        match self.book.renew(token, tick, params.ttl_ticks) {
+            Ok(()) => {
+                let expires_tick = tick.saturating_add(params.ttl_ticks);
+                if let Some(lease) = self.leases.iter_mut().find(|l| l.token == token) {
+                    lease.expires_tick = expires_tick;
+                }
+                proto::ControllerRenewResult {
+                    accepted: true,
+                    reason: None,
+                    expires_tick,
+                }
+            }
+            Err(e) => {
+                self.prune_expired(tick);
+                proto::ControllerRenewResult {
+                    accepted: false,
+                    reason: Some(e.to_owned()),
+                    expires_tick: 0,
+                }
+            }
+        }
+    }
+
+    fn release(&mut self, token_hex: &str) -> proto::ControllerReleaseResult {
+        let token = match decode_token(token_hex) {
+            Ok(t) => t,
+            Err(e) => {
+                return proto::ControllerReleaseResult {
+                    accepted: false,
+                    released_mask: 0,
+                    reason: Some(e.to_owned()),
+                };
+            }
+        };
+        match self.book.release(token) {
+            Some(mask) => {
+                self.leases.retain(|l| l.token != token);
+                self.next_generation = self.next_generation.wrapping_add(1).max(1);
+                proto::ControllerReleaseResult {
+                    accepted: true,
+                    released_mask: mask,
+                    reason: None,
+                }
+            }
+            None => proto::ControllerReleaseResult {
+                accepted: false,
+                released_mask: 0,
+                reason: Some("unknown lease".into()),
+            },
+        }
+    }
+
+    fn invalidate_all(&mut self) {
+        self.book = LeaseBook::default();
+        self.leases.clear();
+        self.active_mask = 0;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+    }
+
+    fn prune_expired(&mut self, tick: u64) -> u32 {
+        let (expired_mask, _, _) = self.book.sample(tick, u64::MAX);
+        if expired_mask != 0 {
+            self.leases.retain(|l| tick < l.expires_tick);
+            self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        }
+        expired_mask
+    }
+
+    /// Poll all active leases' command memfds and submit valid new frames to [`LeaseBook`].
+    /// Returns `true` if every lockstep lease has already delivered a valid frame for `tick`.
+    fn poll_shm(&mut self, tick: u64) -> bool {
+        let mut all_lockstep_ready = true;
+        for lease in &mut self.leases {
+            let is_lockstep = matches!(lease.sync_mode, SyncMode::Lockstep { .. });
+            let mut lockstep_matched = false;
+            if let Ok(Some(payload)) = lease.shm.try_read() {
+                let header_ok = payload.token == lease.token
+                    && payload.lease_generation == lease.lease_generation
+                    && payload.t_client_ns > 0
+                    && payload.mask != 0
+                    && (payload.mask & !lease.mask) == 0;
+                let tick_ok = !is_lockstep || payload.target_tick == tick;
+                let fresh_seq = lease
+                    .last_command_seq
+                    .is_none_or(|prev| payload.command_seq > prev);
+                if header_ok && tick_ok && fresh_seq {
+                    let cmd = payload.to_command();
+                    if self
+                        .book
+                        .submit(lease.token, tick, payload.command_seq, payload.mask, &cmd)
+                        .is_ok()
+                    {
+                        lease.last_command_seq = Some(payload.command_seq);
+                        if is_lockstep {
+                            lockstep_matched = true;
+                        }
+                    }
+                } else if header_ok && is_lockstep && payload.target_tick == tick && !fresh_seq {
+                    lockstep_matched = true;
+                }
+            }
+            if is_lockstep && !lockstep_matched {
+                all_lockstep_ready = false;
+            }
+        }
+        all_lockstep_ready
+    }
+
+    fn capture_hold_all(&mut self, state: &State) -> Result<(), String> {
+        let measured = Command::measured(state).ok_or("invalid measured state")?;
+        self.hold_joints = measured.joints;
+        self.active_mask = 0;
+        Ok(())
+    }
+
+    fn step_external(&mut self, state: &State) -> Result<Command, String> {
+        let _ = self.poll_shm(state.tick);
+        // Use the tightest max_age across active leases (default DEFAULT_MAX_AGE_TICKS).
+        let max_age = self
+            .leases
+            .iter()
+            .map(|l| l.max_age_ticks)
+            .min()
+            .unwrap_or(DEFAULT_MAX_AGE_TICKS);
+        let (expired_mask, _stale_mask, slots) = self.book.sample(state.tick, max_age);
+        if expired_mask != 0 {
+            self.leases.retain(|l| state.tick < l.expires_tick);
+            self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        }
+
+        let mut now_active = 0u32;
+        let mut out = self.hold_joints;
+        for i in 0..NUM_JOINTS {
+            let bit = 1u32 << i;
+            if let Some(cmd) = slots[i] {
+                out[i] = cmd;
+                now_active |= bit;
+            } else {
+                // Transition from actively driven -> stale/expired/released: capture measured pose ONCE.
+                if (self.active_mask & bit) != 0
+                    && state.sensors.positions[i].is_finite()
+                    && state.confirmed_gains[i].valid()
+                {
+                    self.hold_joints[i] = JointCommand {
+                        position_rad: state.sensors.positions[i],
+                        gains: state.confirmed_gains[i],
+                    };
+                }
+                out[i] = self.hold_joints[i];
+            }
+        }
+        self.active_mask = now_active;
+        Ok(Command { joints: out })
+    }
+}
+
+struct ExternalShmController {
+    bus: Arc<Mutex<ExternalBus>>,
+}
+
+impl Controller for ExternalShmController {
+    fn init(&mut self, state: &State) -> Result<(), String> {
+        self.bus.lock().unwrap().capture_hold_all(state)
+    }
+
+    fn step(&mut self, state: &State) -> Result<Command, String> {
+        self.bus.lock().unwrap().step_external(state)
+    }
+
+    fn stop(&mut self) {
+        self.bus.lock().unwrap().active_mask = 0;
     }
 }
 
@@ -165,6 +796,7 @@ pub struct CustomStep {
 pub struct ControllerHost {
     rx: Option<mpsc::Receiver<ControlRequest>>,
     manager: Manager,
+    external_bus: Arc<Mutex<ExternalBus>>,
     /// True whenever the robot is in a custom mode (Hold, Plugin, External).
     custom_active: bool,
     /// True after a custom mode has been entered and its native gains have not yet
@@ -172,9 +804,9 @@ pub struct ControllerHost {
     gains_dirty: bool,
     /// Pending restoration when leaving custom mode; blocks normal goals until cleared.
     needs_gain_restore: bool,
-    /// Joints currently owned by a custom controller (overlays must not overwrite them).
-    owned_mask: u32,
-    /// Last confirmed native gains, refreshed on handoff and used when building `State`.
+    /// Explicit owned mask for non-External custom modes (Hold / Plugin / test custom).
+    static_owned_mask: u32,
+    /// Last confirmed native gains, refreshed on handoff and updated ONLY post-apply.
     confirmed_gains: Option<[Gains; NUM_JOINTS]>,
     /// Last command captured or emitted by custom mode (used when falling back during fall/blind).
     last_command: Option<Command>,
@@ -191,10 +823,11 @@ impl ControllerHost {
             rx: plane.take_receiver(),
             manager: Manager::new(DEFAULT_CUSTOM_MAX_STEP_RAD)
                 .expect("default custom slew limit is valid"),
+            external_bus: Arc::new(Mutex::new(ExternalBus::new())),
             custom_active: false,
             gains_dirty: false,
             needs_gain_restore: false,
-            owned_mask: 0,
+            static_owned_mask: 0,
             confirmed_gains: None,
             last_command: None,
             last_error: None,
@@ -208,10 +841,14 @@ impl ControllerHost {
     }
 
     pub fn owned_mask(&self) -> u32 {
-        if self.custom_active {
-            self.owned_mask
+        if !self.custom_active {
+            return 0;
+        }
+        if self.manager.mode() == Mode::External {
+            let leased = self.external_bus.lock().unwrap().leased_mask();
+            leased | self.static_owned_mask
         } else {
-            0
+            self.static_owned_mask
         }
     }
 
@@ -230,6 +867,100 @@ impl ControllerHost {
         }
     }
 
+    /// Publish sensors and mode metadata to the read-only shared-memory state region.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_state_shm<T: RobotIo>(
+        &self,
+        plane: &ControlPlane,
+        safety: &Safety<T>,
+        sensors: Option<&Sensors>,
+        sensors_fresh: bool,
+        t_read_ns: u64,
+        last_targets_rad: [f64; NUM_JOINTS],
+        gates: LoopGates,
+    ) {
+        let mut features = FEATURE_LOCKSTEP | FEATURE_PER_JOINT_GAINS;
+        if safety.measures_velocity() {
+            features |= FEATURE_MEASURES_VELOCITY;
+        }
+        if safety.measures_load() {
+            features |= FEATURE_MEASURES_LOAD;
+        }
+        plane.state_shm().set_feature_flags(features);
+
+        let Some(sensors) = sensors else {
+            return;
+        };
+        let mut flags = 0u32;
+        if gates.ready {
+            flags |= STATE_FLAG_READY | STATE_FLAG_TORQUE_ON;
+        }
+        if gates.fallen {
+            flags |= STATE_FLAG_FALLEN;
+        }
+        if gates.imu_warm {
+            flags |= STATE_FLAG_IMU_READY;
+        }
+        if sensors_fresh {
+            flags |= STATE_FLAG_SENSORS_FRESH;
+        }
+        if self.custom_active {
+            flags |= STATE_FLAG_CUSTOM_ACTIVE;
+        }
+        if self.custom_active
+            && self.manager.mode() == Mode::External
+            && self.external_bus.lock().unwrap().has_lockstep_leases()
+        {
+            flags |= STATE_FLAG_LOCKSTEP_WAITING;
+        }
+        let t_publish_ns = proto::clock::monotonic_ns();
+        let mode_code = mode_to_u8(self.effective_mode(gates.ready)) as u32;
+        let payload = StateShm::build_payload(
+            plane.generation(),
+            gates.tick,
+            t_read_ns,
+            t_publish_ns,
+            self.owned_mask(),
+            mode_code,
+            flags,
+            sensors,
+            last_targets_rad,
+            self.confirmed_gains,
+        );
+        plane.state_shm().publish(&payload);
+    }
+
+    /// Wait up to the bounded lockstep deadline for active lockstep leases to deliver
+    /// commands for `tick`. Never delays the motor safety loop beyond `min(deadline, period/2)`.
+    pub fn wait_lockstep_if_needed(&mut self, tick: u64, tick_start: Instant, period: Duration) {
+        if !self.custom_active || self.manager.mode() != Mode::External {
+            return;
+        }
+        let deadline_budget = {
+            let bus = self.external_bus.lock().unwrap();
+            if !bus.has_lockstep_leases() {
+                return;
+            }
+            bus.max_lockstep_deadline().min(period / 2)
+        };
+        let deadline = tick_start + deadline_budget;
+        loop {
+            if self.external_bus.lock().unwrap().poll_shm(tick) {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let rem = deadline - now;
+            if rem > Duration::from_micros(300) {
+                std::thread::sleep(Duration::from_micros(150));
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
     /// Preempt custom modes when higher-priority safety/power/gamepad actions occur.
     /// Returns `true` if a custom mode was preempted into built-in or limp.
     #[allow(clippy::too_many_arguments)]
@@ -242,11 +973,17 @@ impl ControllerHost {
         enabled: bool,
         force_limp: bool,
         force_builtin: bool,
+        plane: &ControlPlane,
     ) -> bool {
         let stop_edge = stop_generation != self.last_stop_generation;
         self.last_stop_generation = stop_generation;
         let enable_falling_edge = self.last_enabled && !enabled;
         self.last_enabled = enabled;
+
+        if force_limp {
+            self.external_bus.lock().unwrap().invalidate_all();
+            plane.bump_generation();
+        }
 
         if !self.custom_active {
             if force_limp || !gates.ready || gates.powered_off {
@@ -261,8 +998,10 @@ impl ControllerHost {
         if force_limp || !gates.ready || gates.powered_off {
             tracing::warn!("preempting custom controller to limp");
             self.manager.limp();
+            self.external_bus.lock().unwrap().invalidate_all();
+            plane.bump_generation();
             self.custom_active = false;
-            self.owned_mask = 0;
+            self.static_owned_mask = 0;
             self.confirmed_gains = None;
             self.last_command = None;
             self.gains_dirty = false;
@@ -279,13 +1018,16 @@ impl ControllerHost {
                 in_limp_fall = gates.in_limp_fall,
                 "preempting custom controller to built-in"
             );
-            self.exit_to_builtin(safety, gates.ready && !gates.powered_off);
+            self.exit_to_builtin(safety, gates.ready && !gates.powered_off, plane);
             return true;
         }
 
-        // Explicit `robot.stop` overrides active Plugin/External modes into measured Hold.
+        // Explicit `robot.stop` overrides active Plugin/External modes into measured Hold
+        // and invalidates all external leases.
         if stop_edge && matches!(self.manager.mode(), Mode::Plugin | Mode::External) {
             tracing::warn!("robot.stop preempted active custom controller to hold");
+            self.external_bus.lock().unwrap().invalidate_all();
+            plane.bump_generation();
             if let (Some(sensors), Some(gains)) = (sensors, self.confirmed_gains) {
                 let state = State {
                     sensors: *sensors,
@@ -297,16 +1039,15 @@ impl ControllerHost {
                     tracing::warn!(error = %err, "hold capture failed on robot.stop; dropping to limp");
                     self.manager.limp();
                     self.custom_active = false;
-                    self.owned_mask = 0;
+                    self.static_owned_mask = 0;
                     self.last_error = Some(err.to_owned());
                     self.needs_gain_restore = self.gains_dirty;
                     return true;
                 }
-                self.owned_mask = ALL_JOINTS_MASK;
+                self.static_owned_mask = ALL_JOINTS_MASK;
                 self.last_command = Command::measured(&state);
             } else {
-                // No valid measurement to hold: exit cleanly rather than keep running custom.
-                self.exit_to_builtin(safety, gates.ready && !gates.powered_off);
+                self.exit_to_builtin(safety, gates.ready && !gates.powered_off, plane);
                 return true;
             }
         }
@@ -314,10 +1055,17 @@ impl ControllerHost {
         false
     }
 
-    fn exit_to_builtin<T: RobotIo>(&mut self, safety: &mut Safety<T>, torque_on: bool) {
+    fn exit_to_builtin<T: RobotIo>(
+        &mut self,
+        safety: &mut Safety<T>,
+        torque_on: bool,
+        plane: &ControlPlane,
+    ) {
         self.manager.limp();
+        self.external_bus.lock().unwrap().invalidate_all();
+        plane.bump_generation();
         self.custom_active = false;
-        self.owned_mask = 0;
+        self.static_owned_mask = 0;
         self.last_command = None;
         self.confirmed_gains = None;
         safety.reset_custom_slew(None);
@@ -343,11 +1091,7 @@ impl ControllerHost {
     }
 
     /// Retry pending gain restoration before normal goals resume.
-    pub fn service_gain_restore<T: RobotIo>(
-        &mut self,
-        safety: &mut Safety<T>,
-        torque_on: bool,
-    ) {
+    pub fn service_gain_restore<T: RobotIo>(&mut self, safety: &mut Safety<T>, torque_on: bool) {
         if !self.needs_gain_restore {
             return;
         }
@@ -382,14 +1126,76 @@ impl ControllerHost {
         while let Some(req) = self.rx.as_mut().and_then(|rx| rx.try_recv().ok()) {
             match req {
                 ControlRequest::SetMode { request, reply } => {
-                    let result = self.handle_set_mode(
-                        request,
-                        safety,
-                        sensors,
-                        gates,
-                        &mut torque_cut,
-                    );
+                    let result =
+                        self.handle_set_mode(request, safety, sensors, gates, plane, &mut torque_cut);
                     let _ = reply.send(result);
+                }
+                ControlRequest::Claim { params, reply } => {
+                    let outcome = self.external_bus.lock().unwrap().claim(
+                        plane.state_shm().instance_id(),
+                        gates.tick,
+                        &params,
+                    );
+                    if outcome.result.accepted {
+                        plane.bump_generation();
+                    }
+                    let _ = reply.send(outcome);
+                }
+                ControlRequest::Renew { params, reply } => {
+                    let res = self.external_bus.lock().unwrap().renew(gates.tick, &params);
+                    let _ = reply.send(res);
+                }
+                ControlRequest::Release { token, reply } => {
+                    let res = self.external_bus.lock().unwrap().release(&token);
+                    if res.accepted {
+                        plane.bump_generation();
+                    }
+                    let _ = reply.send(res);
+                }
+                ControlRequest::ReleaseTokens { tokens } => {
+                    let mut any = false;
+                    let mut bus = self.external_bus.lock().unwrap();
+                    for tok in tokens {
+                        if bus.release(&tok).accepted {
+                            any = true;
+                        }
+                    }
+                    drop(bus);
+                    if any {
+                        plane.bump_generation();
+                    }
+                }
+                ControlRequest::SetLoopRate { params, reply } => {
+                    let current_hz = 1e9 / plane.state_shm().period_ns().max(1) as f64;
+                    let _ = reply.send(proto::ControllerLoopRateResult {
+                        accepted: false,
+                        hz: current_hz,
+                        rt_applied: false,
+                        reason: Some(format!(
+                            "loop rate reconfiguration (requested {:.1} Hz) is not yet enabled",
+                            params.hz
+                        )),
+                    });
+                }
+                ControlRequest::RecorderStart { params, reply } => {
+                    let _ = reply.send(proto::ControllerRecorderResult {
+                        accepted: false,
+                        active: false,
+                        path: Some(params.path),
+                        written: 0,
+                        overruns: 0,
+                        reason: Some("per-tick recorder is not yet enabled".into()),
+                    });
+                }
+                ControlRequest::RecorderStop { reply } => {
+                    let _ = reply.send(proto::ControllerRecorderResult {
+                        accepted: true,
+                        active: false,
+                        path: None,
+                        written: 0,
+                        overruns: 0,
+                        reason: None,
+                    });
                 }
             }
         }
@@ -403,13 +1209,16 @@ impl ControllerHost {
         safety: &mut Safety<T>,
         sensors: Option<&Sensors>,
         gates: LoopGates,
+        plane: &ControlPlane,
         torque_cut: &mut bool,
     ) -> Result<ModeStatus, String> {
         match request {
             ModeRequest::Limp => {
                 self.manager.limp();
+                self.external_bus.lock().unwrap().invalidate_all();
+                plane.bump_generation();
                 self.custom_active = false;
-                self.owned_mask = 0;
+                self.static_owned_mask = 0;
                 self.confirmed_gains = None;
                 self.last_command = None;
                 self.gains_dirty = false;
@@ -430,7 +1239,7 @@ impl ControllerHost {
                 })
             }
             ModeRequest::BuiltinPolicy => {
-                self.exit_to_builtin(safety, gates.ready && !gates.powered_off);
+                self.exit_to_builtin(safety, gates.ready && !gates.powered_off, plane);
                 if self.needs_gain_restore {
                     return Err(self
                         .last_error
@@ -451,19 +1260,63 @@ impl ControllerHost {
             }
             ModeRequest::Hold => {
                 let state = self.prepare_custom_handoff(safety, sensors, gates)?;
+                self.external_bus.lock().unwrap().invalidate_all();
                 self.manager.hold(&state).map_err(|e| e.to_owned())?;
                 safety.reset_custom_slew(Some(state.sensors.positions));
                 self.custom_active = true;
                 self.gains_dirty = true;
                 self.needs_gain_restore = false;
-                self.owned_mask = ALL_JOINTS_MASK;
+                self.static_owned_mask = ALL_JOINTS_MASK;
                 self.confirmed_gains = Some(state.confirmed_gains);
                 self.last_command = Command::measured(&state);
                 self.last_error = None;
+                plane.bump_generation();
                 Ok(ModeStatus {
                     mode: Mode::Hold,
                     custom_active: true,
-                    owned_mask: self.owned_mask,
+                    owned_mask: self.owned_mask(),
+                    last_error: None,
+                })
+            }
+            ModeRequest::External {
+                max_step_rad,
+                sync_mode,
+            } => {
+                if let Some(limit) = max_step_rad {
+                    if !limit.is_finite() || limit <= 0.0 {
+                        return Err("max_step_rad must be positive and finite".into());
+                    }
+                    let tightened = limit.min(safety.custom_max_step_rad());
+                    self.manager = Manager::new(tightened).map_err(|e| e.to_owned())?;
+                } else {
+                    self.manager =
+                        Manager::new(safety.custom_max_step_rad()).map_err(|e| e.to_owned())?;
+                }
+                if let Some(sync) = sync_mode {
+                    let mut bus = self.external_bus.lock().unwrap();
+                    bus.default_sync_mode = sync;
+                    for lease in &mut bus.leases {
+                        lease.sync_mode = sync;
+                    }
+                }
+                let state = self.prepare_custom_handoff(safety, sensors, gates)?;
+                let ctrl = Box::new(ExternalShmController {
+                    bus: Arc::clone(&self.external_bus),
+                });
+                self.manager.select(Mode::External, ctrl, &state)?;
+                safety.reset_custom_slew(Some(state.sensors.positions));
+                self.custom_active = true;
+                self.gains_dirty = true;
+                self.needs_gain_restore = false;
+                self.static_owned_mask = 0;
+                self.confirmed_gains = Some(state.confirmed_gains);
+                self.last_command = Command::measured(&state);
+                self.last_error = None;
+                plane.bump_generation();
+                Ok(ModeStatus {
+                    mode: Mode::External,
+                    custom_active: true,
+                    owned_mask: self.owned_mask(),
                     last_error: None,
                 })
             }
@@ -480,7 +1333,6 @@ impl ControllerHost {
                     if !limit.is_finite() || limit <= 0.0 {
                         return Err("max_step_rad must be positive and finite".into());
                     }
-                    // Controller-supplied restrictions can only tighten Safety's ceiling.
                     let tightened = limit.min(safety.custom_max_step_rad());
                     self.manager = Manager::new(tightened).map_err(|e| e.to_owned())?;
                 } else {
@@ -493,14 +1345,15 @@ impl ControllerHost {
                 self.custom_active = true;
                 self.gains_dirty = true;
                 self.needs_gain_restore = false;
-                self.owned_mask = owned_mask & ALL_JOINTS_MASK;
+                self.static_owned_mask = owned_mask & ALL_JOINTS_MASK;
                 self.confirmed_gains = Some(state.confirmed_gains);
                 self.last_command = Command::measured(&state);
                 self.last_error = None;
+                plane.bump_generation();
                 Ok(ModeStatus {
                     mode,
                     custom_active: true,
-                    owned_mask: self.owned_mask,
+                    owned_mask: self.owned_mask(),
                     last_error: None,
                 })
             }
@@ -555,8 +1408,6 @@ impl ControllerHost {
     ) -> CustomStep {
         let result = match (sensors, self.confirmed_gains) {
             (Some(sensors), Some(confirmed_gains)) => {
-                // While fallen, do not advance the custom controller; let Safety::apply_custom
-                // enforce the fall gate and report Limit::Fall without changing gains.
                 if gates.fallen {
                     if let Some(cmd) = self.last_command {
                         CustomStep {
@@ -600,7 +1451,7 @@ impl ControllerHost {
                         }
                         Ok(None) => {
                             self.custom_active = false;
-                            self.owned_mask = 0;
+                            self.static_owned_mask = 0;
                             CustomStep {
                                 targets: hold,
                                 command: None,
@@ -630,7 +1481,7 @@ impl ControllerHost {
                                 }
                             } else {
                                 self.custom_active = false;
-                                self.owned_mask = 0;
+                                self.static_owned_mask = 0;
                                 CustomStep {
                                     targets: hold,
                                     command: None,
@@ -642,7 +1493,6 @@ impl ControllerHost {
                     }
                 }
             }
-            // Blind bus: hold without advancing custom controller or writing custom gains.
             _ => CustomStep {
                 targets: hold,
                 command: None,
@@ -655,7 +1505,7 @@ impl ControllerHost {
     }
 
     /// Confirm custom gains only after [`Safety::apply_custom`] succeeds without
-    /// a fall gate; on failure, keep confirmed gains unchanged (or re-read on next handoff).
+    /// a fall gate.
     pub fn on_custom_apply_ok(&mut self, cmd: &Command, fall_gated: bool) {
         if !fall_gated {
             self.confirmed_gains = Some(cmd.joints.map(|j| j.gains));

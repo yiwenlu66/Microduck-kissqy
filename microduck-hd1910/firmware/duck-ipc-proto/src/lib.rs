@@ -875,6 +875,16 @@ pub mod method {
     pub const ROBOT_SET_SKILL: &str = "robot.setSkill";
     pub const ROBOT_REMOVE_SKILL: &str = "robot.removeSkill";
 
+    // ── controller.* (local custom-controller & shared-memory plane) ─────────
+    pub const CONTROLLER_LAYOUT: &str = "controller.layout";
+    pub const CONTROLLER_CLAIM: &str = "controller.claim";
+    pub const CONTROLLER_RENEW: &str = "controller.renew";
+    pub const CONTROLLER_RELEASE: &str = "controller.release";
+    pub const CONTROLLER_SET_MODE: &str = "controller.setMode";
+    pub const CONTROLLER_SET_LOOP_RATE: &str = "controller.setLoopRate";
+    pub const CONTROLLER_RECORDER_START: &str = "controller.recorderStart";
+    pub const CONTROLLER_RECORDER_STOP: &str = "controller.recorderStop";
+
     /// Subscribe to the raw input stream of the pad `padd` is driving from.
     ///
     /// **The one method in this namespace `padd` answers itself**, on [`super::socket::PAD`]
@@ -2779,6 +2789,171 @@ pub struct SubscribeParams {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RawSubscribeParams {}
+
+// ── controller.* ─────────────────────────────────────────────────────────────
+
+/// Parameters for [`method::CONTROLLER_LAYOUT`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ControllerLayoutParams {}
+
+/// Answer to [`method::CONTROLLER_LAYOUT`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControllerLayoutResult {
+    pub abi_version: u32,
+    pub instance_id: u64,
+    pub state_path: String,
+    pub state_size: u32,
+    pub cmd_size: u32,
+    pub joint_count: u32,
+    pub joint_names: Vec<String>,
+    pub feature_flags: u32,
+    pub period_ns: u64,
+    pub mode: String,
+    pub owned_mask: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Parameters for [`method::CONTROLLER_CLAIM`].
+///
+/// When `accepted == true`, the response line carries the daemon-created command
+/// memfd via `SCM_RIGHTS` on the claiming Unix socket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControllerClaimParams {
+    pub mask: u32,
+    pub ttl_ticks: u64,
+    #[serde(default)]
+    pub max_age_ticks: Option<u64>,
+    #[serde(default)]
+    pub sync_mode: Option<String>,
+    #[serde(default)]
+    pub lockstep_deadline_us: Option<u64>,
+}
+
+/// Answer to [`method::CONTROLLER_CLAIM`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControllerClaimResult {
+    pub accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_generation: Option<u64>,
+    pub mask: u32,
+    pub cmd_size: u32,
+    pub expires_tick: u64,
+}
+
+/// Parameters for [`method::CONTROLLER_RENEW`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControllerRenewParams {
+    pub token: String,
+    pub ttl_ticks: u64,
+}
+
+/// Answer to [`method::CONTROLLER_RENEW`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControllerRenewResult {
+    pub accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub expires_tick: u64,
+}
+
+/// Parameters for [`method::CONTROLLER_RELEASE`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControllerReleaseParams {
+    pub token: String,
+}
+
+/// Answer to [`method::CONTROLLER_RELEASE`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControllerReleaseResult {
+    pub accepted: bool,
+    pub released_mask: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Parameters for [`method::CONTROLLER_SET_MODE`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControllerSetModeParams {
+    pub mode: String,
+    #[serde(default)]
+    pub plugin_path: Option<String>,
+    #[serde(default)]
+    pub plugin_budget_us: Option<u64>,
+    #[serde(default)]
+    pub max_step_rad: Option<f64>,
+    #[serde(default)]
+    pub sync_mode: Option<String>,
+    #[serde(default)]
+    pub lockstep_deadline_us: Option<u64>,
+}
+
+/// Answer to [`method::CONTROLLER_SET_MODE`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControllerModeResult {
+    pub accepted: bool,
+    pub mode: String,
+    pub owned_mask: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Parameters for [`method::CONTROLLER_SET_LOOP_RATE`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControllerSetLoopRateParams {
+    pub hz: f64,
+    #[serde(default)]
+    pub rt_priority: Option<i32>,
+    #[serde(default)]
+    pub mlockall: Option<bool>,
+}
+
+/// Answer to [`method::CONTROLLER_SET_LOOP_RATE`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControllerLoopRateResult {
+    pub accepted: bool,
+    pub hz: f64,
+    pub rt_applied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Parameters for [`method::CONTROLLER_RECORDER_START`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControllerRecorderStartParams {
+    pub path: String,
+    #[serde(default)]
+    pub capacity: Option<usize>,
+}
+
+/// Parameters for [`method::CONTROLLER_RECORDER_STOP`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ControllerRecorderStopParams {}
+
+/// Answer to [`method::CONTROLLER_RECORDER_START`] and [`method::CONTROLLER_RECORDER_STOP`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControllerRecorderResult {
+    pub accepted: bool,
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub written: u64,
+    pub overruns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
 
 /// Answer to [`Call::RobotSubscribe`].
 ///
@@ -6761,6 +6936,23 @@ mod tests {
             ..Default::default()
         };
         assert!(bare.details().is_empty());
+
+        let claim = ControllerClaimParams {
+            mask: 0x7fff,
+            ttl_ticks: 50,
+            max_age_ticks: Some(5),
+            sync_mode: Some("latest".into()),
+            lockstep_deadline_us: Some(4000),
+        };
+        let encoded = serde_json::to_string(&claim).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ControllerClaimParams>(&encoded).unwrap(),
+            claim
+        );
+        assert!(
+            serde_json::from_str::<ControllerClaimParams>(r#"{"mask":1,"ttl_ticks":5,"bogus":1}"#)
+                .is_err()
+        );
 
         let described = PolicySearchHit {
             description: Some("Bows from a stand.".into()),

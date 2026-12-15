@@ -34,6 +34,7 @@ mod raw_stream;
 mod roller;
 mod selftrained_profile;
 mod service_client;
+mod shm;
 mod soc;
 mod sound;
 mod telemetry_geometry;
@@ -770,12 +771,24 @@ struct RobotState {
 }
 
 impl RobotState {
+    #[cfg(test)]
     fn new(
         params: &Params,
         config_path: &std::path::Path,
         force_unhealthy: bool,
         force_busy: bool,
     ) -> Self {
+        Self::new_with_state_shm(params, config_path, force_unhealthy, force_busy, None)
+    }
+
+    fn new_with_state_shm(
+        params: &Params,
+        config_path: &std::path::Path,
+        force_unhealthy: bool,
+        force_busy: bool,
+        state_shm_path: Option<PathBuf>,
+    ) -> Self {
+        let period_ns = params.period().as_nanos().min(u64::MAX as u128) as u64;
         Self {
             read_only: AtomicBool::new(false),
             commissioning: AtomicBool::new(false),
@@ -837,7 +850,10 @@ impl RobotState {
             max_consecutive_errors: params.update_gate.max_consecutive_errors,
             force_unhealthy,
             force_busy,
-            controller_plane: Arc::new(controller_host::ControlPlane::new()),
+            controller_plane: Arc::new(controller_host::ControlPlane::new(
+                period_ns,
+                state_shm_path,
+            )),
         }
     }
 
@@ -1162,11 +1178,13 @@ async fn main() -> ExitCode {
     };
     duck_ipc_proto::log_startup_identity!("robotd");
 
-    let state = Arc::new(RobotState::new(
+    let state_shm_path = PathBuf::from(format!("{}.state.shm", args.socket.display()));
+    let state = Arc::new(RobotState::new_with_state_shm(
         &params,
         &params_path,
         args.unhealthy,
         args.busy,
+        Some(state_shm_path),
     ));
     state
         .read_only
@@ -2533,6 +2551,7 @@ async fn control_loop<T: RobotIo>(
     let raw_port: Arc<str> = Arc::from(params.bus.port.as_str());
     let mut raw_models = raw_stream::ModelCache::default();
     let mut motion_report_started = false;
+    let mut last_applied_targets = hold;
     while !state.shutdown.load(Ordering::Relaxed) {
         ticker.tick().await;
         let tick_start = Instant::now();
@@ -3722,6 +3741,7 @@ async fn control_loop<T: RobotIo>(
             snapshot.enabled,
             force_limp,
             force_builtin,
+            &state.controller_plane,
         );
         if preempted {
             hold = coast.known_positions(hold);
@@ -3740,6 +3760,23 @@ async fn control_loop<T: RobotIo>(
             bringup == Bringup::Ready && !powered_off,
         );
         let custom_mode = controller_host.is_custom();
+
+        // Publish state to shared memory after reading sensors and draining mode/lease
+        // changes, then optionally wait up to the bounded lockstep deadline.
+        let shm_gates = controller_host::LoopGates {
+            ready: bringup == Bringup::Ready,
+            ..loop_gates
+        };
+        controller_host.publish_state_shm(
+            &state.controller_plane,
+            &safety,
+            sensors.as_ref(),
+            fresh.is_some(),
+            sensors_read_ns,
+            last_applied_targets,
+            shm_gates,
+        );
+        controller_host.wait_lockstep_if_needed(loop_gates.tick, tick_start, period);
 
         let driving = !custom_mode
             && snapshot.enabled
@@ -4128,6 +4165,7 @@ async fn control_loop<T: RobotIo>(
                 }
             }
         }
+        last_applied_targets = targets;
 
         // These post-apply facts include the torque/clamp verdict of this tick.
         // Accounting is independent of reports and of whether anyone is connected.
@@ -4703,6 +4741,21 @@ async fn handle(
     let mut decimate = Duration::ZERO;
     let mut last_sent: Option<Instant> = None;
 
+    struct LeaseGuard {
+        plane: Arc<controller_host::ControlPlane>,
+        tokens: Vec<String>,
+    }
+    impl Drop for LeaseGuard {
+        fn drop(&mut self) {
+            self.plane
+                .release_on_disconnect(std::mem::take(&mut self.tokens));
+        }
+    }
+    let mut lease_guard = LeaseGuard {
+        plane: Arc::clone(&state.controller_plane),
+        tokens: Vec::new(),
+    };
+
     loop {
         // Three things can happen: a request arrives, a state frame is due for a subscriber, or a
         // beacon is due for `btd`. Written as nested selects rather than one, because the two
@@ -4828,6 +4881,21 @@ async fn handle(
                 drop(states);
                 drop(beacons);
                 return raw_stream::serve(state, lines, write_half, id).await;
+            }
+            continue;
+        }
+
+        if request.method.starts_with("controller.") {
+            if let Some(id) = request.id.clone() {
+                handle_controller_rpc(
+                    &state,
+                    &mut lease_guard.tokens,
+                    &mut write_half,
+                    id,
+                    &request.method,
+                    request.params.unwrap_or_else(|| serde_json::json!({})),
+                )
+                .await?;
             }
             continue;
         }
@@ -4971,6 +5039,213 @@ async fn handle(
             Err(e) => proto::Response::err(Some(id), e),
         };
         write_line(&mut write_half, &response).await?;
+    }
+}
+
+async fn handle_controller_rpc(
+    state: &RobotState,
+    conn_tokens: &mut Vec<String>,
+    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+    id: proto::Id,
+    method: &str,
+    params: serde_json::Value,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    if state.read_only.load(Ordering::Relaxed) && method != proto::method::CONTROLLER_LAYOUT {
+        let resp = proto::Response::err(
+            Some(id),
+            proto::Error::new(
+                proto::code::INVALID_REQUEST,
+                "robotd is read-only: controller mutations are disabled",
+            ),
+        );
+        return write_line(write_half, &resp).await;
+    }
+
+    match method {
+        proto::method::CONTROLLER_LAYOUT => {
+            if let Err(e) = serde_json::from_value::<proto::ControllerLayoutParams>(params) {
+                let resp = proto::Response::err(
+                    Some(id),
+                    proto::Error::new(proto::code::INVALID_PARAMS, e.to_string()),
+                );
+                return write_line(write_half, &resp).await;
+            }
+            let layout = state.controller_plane.layout();
+            write_line(write_half, &proto::Response::ok(Some(id), &layout)).await
+        }
+        proto::method::CONTROLLER_CLAIM => {
+            let parsed: proto::ControllerClaimParams = match serde_json::from_value(params) {
+                Ok(p) => p,
+                Err(e) => {
+                    let resp = proto::Response::err(
+                        Some(id),
+                        proto::Error::new(proto::code::INVALID_PARAMS, e.to_string()),
+                    );
+                    return write_line(write_half, &resp).await;
+                }
+            };
+            let outcome = state.controller_plane.claim(parsed).await;
+            if outcome.result.accepted
+                && let Some(fd) = outcome.cmd_fd
+            {
+                if let Some(tok) = &outcome.result.token {
+                    conn_tokens.push(tok.clone());
+                }
+                let resp = proto::Response::ok(Some(id), &outcome.result);
+                let mut line = serde_json::to_string(&resp)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                line.push('\n');
+                return shm::write_line_with_fd(write_half, line.as_bytes(), fd.as_raw_fd()).await;
+            }
+            write_line(write_half, &proto::Response::ok(Some(id), &outcome.result)).await
+        }
+        proto::method::CONTROLLER_RENEW => {
+            let parsed: proto::ControllerRenewParams = match serde_json::from_value(params) {
+                Ok(p) => p,
+                Err(e) => {
+                    let resp = proto::Response::err(
+                        Some(id),
+                        proto::Error::new(proto::code::INVALID_PARAMS, e.to_string()),
+                    );
+                    return write_line(write_half, &resp).await;
+                }
+            };
+            let res = state.controller_plane.renew(parsed).await;
+            write_line(write_half, &proto::Response::ok(Some(id), &res)).await
+        }
+        proto::method::CONTROLLER_RELEASE => {
+            let parsed: proto::ControllerReleaseParams = match serde_json::from_value(params) {
+                Ok(p) => p,
+                Err(e) => {
+                    let resp = proto::Response::err(
+                        Some(id),
+                        proto::Error::new(proto::code::INVALID_PARAMS, e.to_string()),
+                    );
+                    return write_line(write_half, &resp).await;
+                }
+            };
+            let res = state.controller_plane.release(parsed.token.clone()).await;
+            if res.accepted {
+                conn_tokens.retain(|t| t != &parsed.token);
+            }
+            write_line(write_half, &proto::Response::ok(Some(id), &res)).await
+        }
+        proto::method::CONTROLLER_SET_MODE => {
+            let parsed: proto::ControllerSetModeParams = match serde_json::from_value(params) {
+                Ok(p) => p,
+                Err(e) => {
+                    let resp = proto::Response::err(
+                        Some(id),
+                        proto::Error::new(proto::code::INVALID_PARAMS, e.to_string()),
+                    );
+                    return write_line(write_half, &resp).await;
+                }
+            };
+            let mode_req = match parsed.mode.as_str() {
+                "limp" => Ok(controller_host::ModeRequest::Limp),
+                "hold" => Ok(controller_host::ModeRequest::Hold),
+                "builtin-policy" | "builtin" => Ok(controller_host::ModeRequest::BuiltinPolicy),
+                "external" => {
+                    let sync = match parsed.sync_mode.as_deref() {
+                        Some(_) => controller_host::SyncMode::parse(
+                            parsed.sync_mode.as_deref(),
+                            parsed.lockstep_deadline_us,
+                        )
+                        .map(Some),
+                        None => Ok(None),
+                    };
+                    sync.map(|sync_mode| controller_host::ModeRequest::External {
+                        max_step_rad: parsed.max_step_rad,
+                        sync_mode,
+                    })
+                }
+                "plugin" => Err("plugin mode requires Phase 4 loader wiring".to_owned()),
+                other => Err(format!(
+                    "unknown controller mode {other:?}; expected limp, hold, builtin-policy, plugin, or external"
+                )),
+            };
+            let result = match mode_req {
+                Ok(req) => match state.controller_plane.set_mode(req).await {
+                    Ok(st) => proto::ControllerModeResult {
+                        accepted: true,
+                        mode: controller_host::mode_wire_name(st.mode).to_owned(),
+                        owned_mask: st.owned_mask,
+                        reason: None,
+                    },
+                    Err(reason) => {
+                        let st = state.controller_plane.status();
+                        proto::ControllerModeResult {
+                            accepted: false,
+                            mode: controller_host::mode_wire_name(st.mode).to_owned(),
+                            owned_mask: st.owned_mask,
+                            reason: Some(reason),
+                        }
+                    }
+                },
+                Err(reason) => {
+                    let st = state.controller_plane.status();
+                    proto::ControllerModeResult {
+                        accepted: false,
+                        mode: controller_host::mode_wire_name(st.mode).to_owned(),
+                        owned_mask: st.owned_mask,
+                        reason: Some(reason),
+                    }
+                }
+            };
+            write_line(write_half, &proto::Response::ok(Some(id), &result)).await
+        }
+        proto::method::CONTROLLER_SET_LOOP_RATE => {
+            let parsed: proto::ControllerSetLoopRateParams = match serde_json::from_value(params) {
+                Ok(p) => p,
+                Err(e) => {
+                    let resp = proto::Response::err(
+                        Some(id),
+                        proto::Error::new(proto::code::INVALID_PARAMS, e.to_string()),
+                    );
+                    return write_line(write_half, &resp).await;
+                }
+            };
+            let res = state.controller_plane.set_loop_rate(parsed).await;
+            write_line(write_half, &proto::Response::ok(Some(id), &res)).await
+        }
+        proto::method::CONTROLLER_RECORDER_START => {
+            let parsed: proto::ControllerRecorderStartParams = match serde_json::from_value(params)
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    let resp = proto::Response::err(
+                        Some(id),
+                        proto::Error::new(proto::code::INVALID_PARAMS, e.to_string()),
+                    );
+                    return write_line(write_half, &resp).await;
+                }
+            };
+            let res = state.controller_plane.recorder_start(parsed).await;
+            write_line(write_half, &proto::Response::ok(Some(id), &res)).await
+        }
+        proto::method::CONTROLLER_RECORDER_STOP => {
+            if let Err(e) = serde_json::from_value::<proto::ControllerRecorderStopParams>(params) {
+                let resp = proto::Response::err(
+                    Some(id),
+                    proto::Error::new(proto::code::INVALID_PARAMS, e.to_string()),
+                );
+                return write_line(write_half, &resp).await;
+            }
+            let res = state.controller_plane.recorder_stop().await;
+            write_line(write_half, &proto::Response::ok(Some(id), &res)).await
+        }
+        _ => {
+            let resp = proto::Response::err(
+                Some(id),
+                proto::Error::new(
+                    proto::code::METHOD_NOT_FOUND,
+                    format!("unknown method {method:?}"),
+                ),
+            );
+            write_line(write_half, &resp).await
+        }
     }
 }
 
@@ -11610,6 +11885,181 @@ mod controller_wiring_tests {
             }
         }
         assert!(saw_fall_limit, "custom mode must report fall limit when robot falls");
+
+        state.shutdown.store(true, Ordering::Relaxed);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shm_external_latest_wins_conflict_expiry_and_lockstep() {
+        use std::os::fd::AsRawFd;
+
+        let mut params = Params::default();
+        params.policy.enabled = false;
+        params.audio.enabled = false;
+        let state = Arc::new(RobotState::new(
+            &params,
+            Path::new("/test/robotd.toml"),
+            false,
+            false,
+        ));
+        let intents = Arc::new(Intents::new());
+        let io = Arc::new(std::sync::Mutex::new(FakeIo::at(DEFAULT_POSITION)));
+        let handle = tokio::spawn(control_loop(
+            SharedIo(Arc::clone(&io)),
+            Arc::clone(&state),
+            Arc::clone(&intents),
+            params,
+            PathBuf::from("/nonexistent/robotd.toml"),
+            Duration::from_millis(5),
+            Arc::new(|| {}),
+        ));
+
+        intents.request_init();
+        let deadline = Instant::now() + HOME_RAMP + Duration::from_secs(2);
+        while !state.homed.load(Ordering::Relaxed) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Verify state SHM is publishing live ticks.
+        let layout = state.controller_plane.layout();
+        assert_eq!(layout.abi_version, shm::SHM_ABI_VERSION);
+        assert_eq!(layout.state_size, std::mem::size_of::<shm::StateRegion>() as u32);
+        assert_eq!(layout.cmd_size, std::mem::size_of::<shm::CmdRegion>() as u32);
+        assert_eq!(layout.joint_count, NUM_JOINTS as u32);
+        assert!(Path::new(&layout.state_path).exists());
+
+        // Claim joint 0 (latest-wins, ttl=40 ticks, max_age=3 ticks).
+        let claim = state
+            .controller_plane
+            .claim(proto::ControllerClaimParams {
+                mask: 0b1,
+                ttl_ticks: 40,
+                max_age_ticks: Some(3),
+                sync_mode: Some("latest".into()),
+                lockstep_deadline_us: None,
+            })
+            .await;
+        assert!(claim.result.accepted, "{:?}", claim.result);
+        let tok_hex = claim.result.token.clone().unwrap();
+        let tok = shm::decode_token(&tok_hex).unwrap();
+        let lease_gen = claim.result.lease_generation.unwrap();
+        let cmd_fd = claim.cmd_fd.expect("expected command memfd");
+
+        // Overlapping claim must be denied.
+        let conflict = state
+            .controller_plane
+            .claim(proto::ControllerClaimParams {
+                mask: 0b11,
+                ttl_ticks: 40,
+                max_age_ticks: Some(3),
+                sync_mode: None,
+                lockstep_deadline_us: None,
+            })
+            .await;
+        assert!(!conflict.result.accepted);
+        assert!(conflict.cmd_fd.is_none());
+
+        // Enter External mode.
+        let mode_st = state
+            .controller_plane
+            .set_mode(controller_host::ModeRequest::External {
+                max_step_rad: Some(0.2),
+                sync_mode: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(mode_st.mode, CtrlMode::External);
+        assert_eq!(mode_st.owned_mask, 0b1);
+
+        // Map command memfd and write target = 0.35, kp = 11 for joint 0.
+        let len = std::mem::size_of::<shm::CmdRegion>();
+        let mapped = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                cmd_fd.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(mapped, libc::MAP_FAILED);
+        let region = mapped.cast::<shm::CmdRegion>();
+        let write_cmd = |seq_num: u64, target_tick: u64, pos0: f64, kp0: u8| unsafe {
+            let mut payload = shm::CmdPayload {
+                command_seq: seq_num,
+                lease_generation: lease_gen,
+                target_tick,
+                t_client_ns: proto::clock::monotonic_ns().max(1),
+                mask: 0b1,
+                flags: 0,
+                token: tok,
+                positions_rad: DEFAULT_POSITION,
+                kp: [5; 16],
+                kd: [0; 16],
+                torque_limit: [1000; 16],
+                reserved: [0; 1],
+            };
+            payload.positions_rad[0] = pos0;
+            payload.kp[0] = kp0;
+            let s = &*std::ptr::addr_of!((*region).slot.seq);
+            let cur = s.load(Ordering::Relaxed);
+            s.store(cur.wrapping_add(1), Ordering::Release);
+            std::sync::atomic::fence(Ordering::Release);
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*region).slot.payload), payload);
+            std::sync::atomic::fence(Ordering::Release);
+            s.store(cur.wrapping_add(2), Ordering::Release);
+        };
+
+        for seq in 1..=6u64 {
+            write_cmd(seq, 0, 0.35, 11);
+            tokio::time::sleep(Duration::from_millis(8)).await;
+        }
+        {
+            let guard = io.lock().unwrap();
+            assert!(
+                (guard.last_written.unwrap().positions[0] - 0.35).abs() < 1e-6,
+                "joint 0 should track external SHM target: {:?}",
+                guard.last_written.unwrap().positions[0]
+            );
+            assert_eq!(guard.last_joint_gains.unwrap()[0].kp, 11);
+        }
+
+        // Let the lease expire (40 ticks * 5ms = 200ms) -> writing after expiry must be ignored,
+        // and joint 0 stays held at measured pose 0.35.
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        write_cmd(100, 0, -0.5, 15);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        {
+            let guard = io.lock().unwrap();
+            assert!(
+                (guard.last_written.unwrap().positions[0] - 0.35).abs() < 1e-6,
+                "expired lease must hold measured pose, not apply new write: {}",
+                guard.last_written.unwrap().positions[0]
+            );
+        }
+        unsafe { libc::munmap(mapped, len) };
+
+        // Lockstep mode: claim with lockstep deadline=2000us, verify missing deadline never stalls loop.
+        let lockstep_claim = state
+            .controller_plane
+            .claim(proto::ControllerClaimParams {
+                mask: 0b10,
+                ttl_ticks: 40,
+                max_age_ticks: Some(2),
+                sync_mode: Some("lockstep".into()),
+                lockstep_deadline_us: Some(2000),
+            })
+            .await;
+        assert!(lockstep_claim.result.accepted);
+        let ticks_before = state.ticks.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let ticks_after = state.ticks.load(Ordering::Relaxed);
+        assert!(
+            ticks_after >= ticks_before + 5,
+            "lockstep deadline miss must not stall safety loop ({ticks_before} -> {ticks_after})"
+        );
 
         state.shutdown.store(true, Ordering::Relaxed);
         handle.await.unwrap();
