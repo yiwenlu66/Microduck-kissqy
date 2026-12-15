@@ -3882,7 +3882,7 @@ async fn control_loop<T: RobotIo>(
         let mut custom_command: Option<duck_control::controller::Command> = None;
         let (mut targets, gain, moving, policy_label) = if custom_mode {
             let step = controller_host.step_custom(
-                sensors.as_ref(),
+                if loop_gates.fallen { fresh.as_ref() } else { sensors.as_ref() },
                 hold,
                 loop_gates,
                 &state.controller_plane,
@@ -4203,10 +4203,19 @@ async fn control_loop<T: RobotIo>(
         }
         if startup_pose_ready && !controller_host.blocks_normal_goals() {
             if let Some(cmd) = custom_command {
-                match safety.apply_custom(cmd, hold, gain) {
+                let fall_pending = controller_host.fall_restore_pending();
+                let result = if fall_pending && !loop_gates.fallen {
+                    safety.apply(targets, targets, gain)
+                } else {
+                    safety.apply_custom(cmd, if loop_gates.fallen { targets } else { hold }, gain)
+                };
+                match result {
                     Ok(applied) => {
                         let fall_gated = applied.limited_by(duck_control::safety::Limit::Fall);
-                        controller_host.on_custom_apply_ok(&cmd, fall_gated);
+                        controller_host.on_custom_apply_ok(&cmd, fall_gated || fall_pending);
+                        if fall_pending {
+                            controller_host.restore_after_fall(&mut safety, loop_gates);
+                        }
                         if let Some(applied_targets) = safety.last_custom_targets() {
                             targets = applied_targets;
                         }
@@ -4217,7 +4226,7 @@ async fn control_loop<T: RobotIo>(
                         controller_host.on_custom_apply_err(&e.to_string());
                     }
                 }
-            } else {
+            } else if !custom_mode {
                 match safety.apply(targets, hold, gain) {
                     Ok(applied) => limits.extend(applied.limits),
                     // Upstream keeps the last motor goal when a write fails and tries the
@@ -11952,7 +11961,7 @@ mod controller_wiring_tests {
     }
 
     #[tokio::test]
-    async fn custom_mode_fall_gate_holds_without_writing_custom_gains() {
+    async fn custom_fall_captures_measured_pose_and_restores_gains() {
         let mut params = Params::default();
         params.policy.enabled = false;
         params.audio.enabled = false;
@@ -11997,6 +12006,10 @@ mod controller_wiring_tests {
             .await
             .unwrap();
 
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        let measured_before = io.lock().unwrap().last_written.unwrap().positions[0];
+        assert!((measured_before - 0.5).abs() < 1e-6);
+        assert_eq!(io.lock().unwrap().last_joint_gains.unwrap()[0].kp, 15);
         // Tip the IMU over to trigger fall detection.
         io.lock().unwrap().set_imu(duck_control::ImuData {
             gravity: [0.0, 0.0, 0.0],
@@ -12014,6 +12027,11 @@ mod controller_wiring_tests {
             }
         }
         assert!(saw_fall_limit, "custom mode must report fall limit when robot falls");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let guard = io.lock().unwrap();
+        assert!((guard.last_written.unwrap().positions[0] - measured_before).abs() < 0.01, "fall must hold measured pose, not stale HOME");
+        assert_eq!(guard.last_joint_gains.unwrap()[0].kp, duck_control::deployment::firmware_p());
+        drop(guard);
 
         state.shutdown.store(true, Ordering::Relaxed);
         handle.await.unwrap();

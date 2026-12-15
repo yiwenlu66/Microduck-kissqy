@@ -901,6 +901,8 @@ pub struct ControllerHost {
     confirmed_gains: Option<[Gains; NUM_JOINTS]>,
     /// Last command captured or emitted by custom mode (used when falling back during fall/blind).
     last_command: Option<Command>,
+    fall_hold: Option<Command>,
+    fall_restore_pending: bool,
     last_error: Option<String>,
     /// Track `robot.stop` generation so explicit stops preempt active custom modes.
     last_stop_generation: u64,
@@ -922,6 +924,8 @@ impl ControllerHost {
             static_owned_mask: 0,
             confirmed_gains: None,
             last_command: None,
+            fall_hold: None,
+            fall_restore_pending: false,
             last_error: None,
             last_stop_generation: initial_stop_generation,
             last_enabled: initial_enabled,
@@ -1158,6 +1162,8 @@ impl ControllerHost {
         self.custom_active = false;
         self.static_owned_mask = 0;
         self.last_command = None;
+        self.fall_hold = None;
+        self.fall_restore_pending = false;
         self.confirmed_gains = None;
         safety.reset_custom_slew(None);
         if self.gains_dirty && safety.confirmed_torque() == Some(true) {
@@ -1504,6 +1510,8 @@ impl ControllerHost {
                 self.static_owned_mask = 0;
                 self.confirmed_gains = None;
                 self.last_command = None;
+                self.fall_hold = None;
+                self.fall_restore_pending = false;
                 self.gains_dirty = false;
                 self.needs_gain_restore = false;
                 safety.reset_custom_slew(None);
@@ -1681,23 +1689,28 @@ impl ControllerHost {
     ) -> CustomStep {
         let result = match (sensors, self.confirmed_gains) {
             (Some(sensors), Some(confirmed_gains)) => {
-                if gates.fallen {
-                    if let Some(cmd) = self.last_command {
-                        CustomStep {
-                            targets: hold,
-                            command: Some(cmd),
-                            moving: false,
-                            label: Cow::Borrowed("custom_fall_hold"),
-                        }
-                    } else {
-                        CustomStep {
-                            targets: hold,
-                            command: None,
-                            moving: false,
-                            label: Cow::Borrowed("custom_fall_hold"),
+                if gates.fallen || self.fall_restore_pending {
+                    if self.fall_hold.is_none() {
+                        let state = State { sensors: *sensors, confirmed_gains, tick: gates.tick, dt: gates.dt };
+                        if let Some(command) = Command::measured(&state) {
+                            self.manager.hold(&state).expect("measured state already validated");
+                            self.external_bus.lock().unwrap().invalidate_all();
+                            plane.bump_generation();
+                            self.static_owned_mask = ALL_JOINTS_MASK;
+                            self.fall_hold = Some(command);
+                            self.last_command = Some(command);
+                            self.fall_restore_pending = true;
                         }
                     }
+                    let command = self.fall_hold;
+                    CustomStep {
+                        targets: command.map(|c| c.joints.map(|j| j.position_rad)).unwrap_or(hold),
+                        command,
+                        moving: false,
+                        label: Cow::Borrowed("custom_fall_hold"),
+                    }
                 } else {
+                    self.fall_hold = None;
                     let state = State {
                         sensors: *sensors,
                         confirmed_gains,
@@ -1775,6 +1788,33 @@ impl ControllerHost {
         };
         self.publish(plane, gates);
         result
+    }
+
+    pub fn fall_restore_pending(&self) -> bool { self.fall_restore_pending }
+
+    /// The captured fall goal must reach the bus before restoring native gains.
+    pub fn restore_after_fall<T: RobotIo>(&mut self, safety: &mut Safety<T>, gates: LoopGates) {
+        if !self.fall_restore_pending { return; }
+        let Some(command) = self.fall_hold else { return; };
+        let result = safety.restore_joint_gains().and_then(|()| safety.read_joint_gains());
+        match result {
+            Ok(gains) => {
+                let mut sensors = Sensors::default();
+                sensors.positions = command.joints.map(|j| j.position_rad);
+                let state = State { sensors, confirmed_gains: gains, tick: gates.tick, dt: gates.dt };
+                if self.manager.hold(&state).is_ok() {
+                    self.fall_hold = Command::measured(&state);
+                    self.last_command = self.fall_hold;
+                    self.confirmed_gains = Some(gains);
+                    self.gains_dirty = false;
+                    self.fall_restore_pending = false;
+                    safety.reset_custom_slew(Some(sensors.positions));
+                }
+            }
+            Err(e) => {
+                self.last_error = Some(format!("fall gain restoration failed: {e}"));
+            }
+        }
     }
 
     /// Confirm custom gains only after [`Safety::apply_custom`] succeeds without

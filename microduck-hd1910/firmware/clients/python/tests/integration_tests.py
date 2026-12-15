@@ -912,12 +912,48 @@ device = "default"
                 back = client.set_mode("builtin-policy")
                 assert back["accepted"] and back["mode"] == "builtin-policy", back
 
+            custom_end_ns = time.monotonic_ns()
             # Verify emulator registers restored to model P=5, D=0, limit=1000!
             st_restored = ctl({"op": "status"})
             assert all(
                 s["torque"] == 1 and s["p"] == 5 and s["d"] == 0 and s["limit"] == 1000
                 for s in st_restored["servos"]
             ), st_restored
+
+            # Fall from a custom offset holds the measured pose before restoring stock gains.
+            with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as lease:
+                assert client.set_mode("external", max_step_rad=0.01)["accepted"]
+                target = list(client.read_state().positions_rad)
+                target[7] = 0.25
+                for _ in range(40):
+                    lease.write(target, kp=8, kd=3, torque_limit=800)
+                    time.sleep(0.02)
+                assert abs(client.read_state().positions_rad[7] - 0.25) < 0.02
+                start = time.monotonic_ns()
+                ctl({"op": "tilt", "pitch": 90})
+                deadline = time.monotonic() + 4
+                while time.monotonic() < deadline and not client.read_state().fallen:
+                    time.sleep(0.02)
+                assert client.read_state().fallen
+                time.sleep(0.15)
+                servo = next(s for s in ctl({"op": "status"})["servos"] if s["id"] == 32)
+                assert abs(servo["position_rad"] - 0.25) < 0.03, servo
+                assert (servo["p"], servo["d"], servo["limit"]) == (5, 0, 1000), servo
+                events = [json.loads(line) for line in wire_log.read_text().splitlines() if line.strip()]
+                writes = [e for e in events if e.get("monotonic_ns", 0) >= start and e.get("instruction") == "SYNC_WRITE"]
+                goals = [r["goal_raw"] for e in writes if e.get("address") == 42 for r in e["writes"] if r["id"] == 32]
+                assert goals and all(abs(g - 1856) <= 3 for g in goals), goals
+                restores = [e for e in writes if e.get("address") == 48 and any(r["id"] == 32 and r["data"] == [232, 3, 5, 0] for r in e["writes"])]
+                assert restores, "fall must restore stock gains"
+                restore_ns = restores[0]["monotonic_ns"]
+                assert any(e.get("address") == 42 and e["monotonic_ns"] < restore_ns for e in writes), "hold must be commanded before gains restore"
+                assert any(e.get("instruction") == "SYNC_READ" and e.get("address") == 48 and e.get("monotonic_ns", 0) > restore_ns for e in events), "restore must be confirmed by readback"
+                ctl({"op": "tilt", "pitch": 0})
+                deadline = time.monotonic() + 4
+                while time.monotonic() < deadline and client.read_state().fallen:
+                    time.sleep(0.02)
+                assert not client.read_state().fallen
+                assert client.set_mode("builtin-policy")["accepted"]
 
             # A failed torque readback during HOME cannot be reported as accepted
             # or allow the HOME ramp to finish and report Ready.
@@ -947,7 +983,7 @@ device = "default"
         emu_proc = None
 
         events = [json.loads(line) for line in wire_log.read_text().splitlines() if line.strip()]
-        reqs = [e for e in events if e.get("event") == "request" and e.get("monotonic_ns", 0) >= custom_start_ns]
+        reqs = [e for e in events if e.get("event") == "request" and custom_start_ns <= e.get("monotonic_ns", 0) <= custom_end_ns]
 
         # 1. Handoff readback: SYNC_READ address=48 length=4 across all 15 servos.
         gain_reads = [
