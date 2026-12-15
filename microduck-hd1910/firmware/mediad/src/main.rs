@@ -433,11 +433,16 @@ fn main() -> ExitCode {
         // `get_frame` surface in `architecture.md` §5.3 is what the rest of it is for. The branch
         // runs from the start rather than being added later, because a tee inserted into a live
         // pipeline is a different and much harder problem than a tee that was always there.
+        #[cfg(target_os = "linux")]
+        let ring_clock_enabled = args.frame_ring_path.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let ring_clock_enabled = false;
         let (_pipeline, mut channels, frames, stream_branch) = match mediad::pipeline::start(
             source.clone(),
             &producer,
             &settings,
             std::sync::Arc::clone(&relays),
+            ring_clock_enabled,
         ) {
             Ok(started) => started,
             Err(e) => {

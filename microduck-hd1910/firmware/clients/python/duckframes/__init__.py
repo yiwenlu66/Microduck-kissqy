@@ -1,4 +1,4 @@
-"""Read Linux duck-frame-ring v1 files without a NumPy dependency.
+"""Read Linux duck-frame-ring v2 files without a NumPy dependency.
 
 The ring can be recreated while this mapping remains open. Reopen on producer restart
 or configuration changes. `latest` returns immutable pixel bytes, or None.
@@ -33,6 +33,12 @@ def _barrier(command):
         raise OSError(err, os.strerror(err))
 
 
+TIMESTAMP_UNKNOWN = 0
+TIMESTAMP_DRIVER = 1
+TIMESTAMP_ESTIMATED = 2
+TIMESTAMP_INVALID = 4
+
+
 class Reader:
     def __init__(self, path):
         _barrier(_CMD_REGISTER_PRIVATE_EXPEDITED)
@@ -52,9 +58,9 @@ class Reader:
         try:
             head = ctypes.string_at(self._ptr, 64)
             version, self.slots, self.capacity, self.slot_size = struct.unpack_from("<IIII", head, 8)
-            if head[:8] != b"DUCKFRM1" or version != 1:
+            if head[:8] != b"DUCKFRM2" or version != 2:
                 raise ValueError("unknown frame ring version")
-            expected_slot = (64 + self.capacity + 7) & ~7
+            expected_slot = (72 + self.capacity + 7) & ~7
             if not 2 <= self.slots <= 64 or not 0 < self.capacity <= 64 * 1024 * 1024 or self.slot_size != expected_slot or self._length != 64 + self.slots * self.slot_size:
                 raise ValueError("invalid frame ring dimensions")
             self._seen = 0
@@ -82,12 +88,12 @@ class Reader:
             first = _LOAD(base, 2)  # __ATOMIC_ACQUIRE
             if not first or first & 1:
                 continue
-            header = ctypes.string_at(base + 8, 56)
-            seq, capture, start, end, width, height, stride, fmt, exposure, gain = struct.unpack("<QQQQIIIIII", header)
+            header = ctypes.string_at(base + 8, 64)
+            seq, capture, start, end, width, height, stride, fmt, exposure, gain, flags, _reserved = struct.unpack("<QQQQIIIIIIII", header)
             length = stride * height
             if length > self.capacity:
                 continue
-            pixels = ctypes.string_at(base + 64, length)
+            pixels = ctypes.string_at(base + 72, length)
             _barrier(_CMD_PRIVATE_EXPEDITED)
             second = _LOAD(base, 0)  # relaxed; fence above orders the preceding copy
             if first != second or seq != first // 2:
@@ -96,7 +102,7 @@ class Reader:
                 best = {"sequence": seq, "capture_ns": capture, "exposure_start_ns": start,
                         "exposure_end_ns": end, "width": width, "height": height,
                         "stride": stride, "format": fmt.to_bytes(4, "little").decode("ascii"),
-                        "exposure_lines": exposure, "gain": gain, "data": pixels}
+                        "exposure_lines": exposure, "gain": gain, "timestamp_flags": flags, "data": pixels}
         if best is not None and best["sequence"] >= self._seen:
             self._seen = best["sequence"]
             return best

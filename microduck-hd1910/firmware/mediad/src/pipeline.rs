@@ -411,6 +411,7 @@ pub fn start(
     producer: &crate::producer::Producer,
     settings: &Settings,
     relays: Arc<crate::turn::Relays>,
+    ring_clock_enabled: bool,
 ) -> Result<(
     gst::Pipeline,
     mpsc::Receiver<Channel>,
@@ -455,6 +456,12 @@ pub fn start(
     )?;
 
     let pipeline = gst::Pipeline::new();
+    if ring_clock_enabled {
+        // A dedicated clock avoids mutating the global singleton used by other pipelines.
+        let clock: gst::SystemClock = glib::Object::new();
+        clock.set_clock_type(gst::ClockType::Monotonic);
+        pipeline.use_clock(Some(&clock));
+    }
 
     let src = match &source {
         Source::Test => {
@@ -478,6 +485,15 @@ pub fn start(
         }
         Source::Sim(addr) => sim_source(addr, width, height, fps)?,
     };
+
+    #[cfg(target_os = "linux")]
+    let timestamp_guard = if ring_clock_enabled && matches!(&source, Source::Camera(_)) {
+        Some(TimestampGuard::install(&src)?)
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let timestamp_guard = None;
 
     // Pinned rather than negotiated, because both branches of the tee depend on the answer, and a
     // raw consumer that has to guess the format is one that gets it wrong the first time the
@@ -665,7 +681,13 @@ pub fn start(
         .max_buffers(1)
         .drop(true)
         .build();
-    wire_frames(&appsink, frames.clone(), out_width, out_height);
+    wire_frames(
+        &appsink,
+        frames.clone(),
+        out_width,
+        out_height,
+        timestamp_guard,
+    );
 
     // ── the H.264 branch, for a Space this robot streams to ─────────────────
     //
@@ -1149,8 +1171,131 @@ fn link_tee_branch(tee: &gst::Element, branch: &gst::Element) -> Result<()> {
     Ok(())
 }
 
+/// Evidence that v4l2src actually accepted a driver timestamp for a given source PTS.
+/// GStreamer's source silently estimates a timestamp when a driver provides none. Its
+/// 1.26 debug message `ts: ... now ... delay ...` is emitted only on the accepted-driver
+/// path, synchronously before the buffer is pushed. The source pad pairs that marker with
+/// the PTS; if logging changes, buffers fail closed rather than gaining false provenance.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct TimestampGuard {
+    pending: std::sync::atomic::AtomicBool,
+    accepted: Mutex<std::collections::VecDeque<(u64, bool)>>,
+}
+#[cfg(not(target_os = "linux"))]
+struct TimestampGuard;
+
+#[cfg(target_os = "linux")]
+impl TimestampGuard {
+    fn install(source: &gst::Element) -> Result<Arc<Self>> {
+        let guard = Arc::new(Self::default());
+        let weak = Arc::downgrade(&guard);
+        let source_ptr = source.as_ptr() as usize;
+        // Explicitly enable the DEBUG category: the positive per-frame evidence is otherwise
+        // filtered before it reaches the log callback. This is only installed with ring opt-in.
+        unsafe { gst::ffi::gst_debug_set_active(1) };
+        let category = gst::log::DebugCategory::get("v4l2src")
+            .context("v4l2src debug category unavailable; cannot validate timestamp provenance")?;
+        if category.threshold() < gst::DebugLevel::Debug {
+            category.set_threshold(gst::DebugLevel::Debug);
+        }
+        gst::log::add_log_function(move |category, level, _, _, _, object, message| {
+            if category.name() != "v4l2src"
+                || level != gst::DebugLevel::Debug
+                || object.is_none_or(|o| o.as_ptr() as usize != source_ptr)
+            {
+                return;
+            }
+            if let Some(text) = message.get() {
+                if text.starts_with("ts: ") && text.contains(" delay ") {
+                    if let Some(guard) = weak.upgrade() {
+                        guard
+                            .pending
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
+                }
+            }
+        });
+        let on_source = guard.clone();
+        source
+            .static_pad("src")
+            .context("camera source pad missing")?
+            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                let accepted = on_source
+                    .pending
+                    .swap(false, std::sync::atomic::Ordering::AcqRel);
+                if let Some(gst::PadProbeData::Buffer(buffer)) = info.data.as_ref() {
+                    if let Some(pts) = buffer.pts() {
+                        if let Ok(mut list) = on_source.accepted.lock() {
+                            list.push_back((pts.nseconds(), accepted));
+                            if list.len() > 128 {
+                                list.pop_front();
+                            }
+                        }
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            })
+            .context("could not install timestamp source probe")?;
+        Ok(guard)
+    }
+
+    fn accepted(&self, pts: u64) -> bool {
+        self.accepted.lock().is_ok_and(|list| {
+            let mut matching = list.iter().filter(|(value, _)| *value == pts);
+            matches!(matching.next(), Some((_, true))) && matching.next().is_none()
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn capture_timestamp(
+    sample: &gst::Sample,
+    sink: &gst_app::AppSink,
+    guard: Option<&TimestampGuard>,
+) -> (u64, u32) {
+    use duck_frame_ring::{TIMESTAMP_DRIVER, TIMESTAMP_INVALID, TIMESTAMP_UNKNOWN};
+    let Some(guard) = guard else {
+        return (0, TIMESTAMP_UNKNOWN);
+    };
+    let candidate = (|| {
+        let pts = sample.buffer()?.pts()?;
+        if !guard.accepted(pts.nseconds()) {
+            return None;
+        }
+        let segment = sample.segment()?.downcast_ref::<gst::ClockTime>()?;
+        let running = segment.to_running_time(pts)?;
+        let capture = sink
+            .base_time()?
+            .nseconds()
+            .checked_add(running.nseconds())?;
+        let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
+            return None;
+        }
+        let now = u64::try_from(now.tv_sec)
+            .ok()?
+            .checked_mul(1_000_000_000)?
+            .checked_add(u64::try_from(now.tv_nsec).ok()?)?;
+        valid_capture_age(now, capture).then_some(capture)
+    })();
+    candidate.map_or((0, TIMESTAMP_INVALID), |ns| (ns, TIMESTAMP_DRIVER))
+}
+
+#[cfg(target_os = "linux")]
+fn valid_capture_age(now: u64, capture: u64) -> bool {
+    now.checked_sub(capture)
+        .is_some_and(|age| age > 0 && age < 200_000_000)
+}
+
 /// Answer a reader's request for a frame out of the raw branch, and drop every other buffer.
-fn wire_frames(appsink: &gst_app::AppSink, frames: Frames, width: u32, height: u32) {
+fn wire_frames(
+    appsink: &gst_app::AppSink,
+    frames: Frames,
+    width: u32,
+    height: u32,
+    #[allow(unused_variables)] timestamp_guard: Option<Arc<TimestampGuard>>,
+) {
     appsink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
             .new_sample(move |sink| {
@@ -1191,7 +1336,11 @@ fn wire_frames(appsink: &gst_app::AppSink, frames: Frames, width: u32, height: u
                         .and_then(|m| m.stride().first().copied())
                         .and_then(|s| usize::try_from(s).ok())
                         .unwrap_or(width as usize * 2);
-                    frames.0.ring.feed(map.as_slice(), width, height, stride);
+                    let timestamp = capture_timestamp(&sample, sink, timestamp_guard.as_deref());
+                    frames
+                        .0
+                        .ring
+                        .feed(map.as_slice(), width, height, stride, timestamp);
                 }
                 if !requested {
                     return Ok(gst::FlowSuccess::Ok);
@@ -2534,6 +2683,21 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn capture_age_and_duplicate_pts_fail_closed() {
+        assert!(!valid_capture_age(100, 100));
+        assert!(!valid_capture_age(100, 101));
+        assert!(valid_capture_age(200_000_001, 2));
+        assert!(!valid_capture_age(200_000_001, 1));
+        let guard = TimestampGuard::default();
+        guard.accepted.lock().unwrap().push_back((9, true));
+        assert!(guard.accepted(9));
+        guard.accepted.lock().unwrap().push_back((9, false));
+        assert!(!guard.accepted(9));
+        assert!(!guard.accepted(10));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn videotestsrc_reaches_ring_through_raw_appsink() {
         gst::init().unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -2565,7 +2729,7 @@ mod tests {
             .build()
             .unwrap();
         let sink = gst_app::AppSink::builder().sync(false).build();
-        wire_frames(&sink, frames.clone(), 64, 48);
+        wire_frames(&sink, frames.clone(), 64, 48, None);
         pipeline
             .add_many([&source, &filter, sink.upcast_ref()])
             .unwrap();
@@ -2584,6 +2748,108 @@ mod tests {
         }
         pipeline.set_state(gst::State::Null).unwrap();
         assert!(sequence >= 3, "fake source did not deliver frames");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn camera_pts_requires_positive_driver_evidence_and_is_monotonic() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        gst::init().unwrap();
+        let _category = gst::log::DebugCategory::get("v4l2src").unwrap_or_else(|| {
+            gst::log::DebugCategory::new("v4l2src", gst::DebugColorFlags::empty(), Some("test"))
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frames");
+        let frames = Frames::default();
+        frames.allow_ring(path.clone(), 64, 48);
+        frames
+            .configure_ring(crate::ring::Config {
+                enabled: true,
+                width: Some(32),
+                height: Some(24),
+                fps: Some(30),
+                control_core: None,
+            })
+            .unwrap();
+        let pipeline = gst::Pipeline::new();
+        let clock: gst::SystemClock = glib::Object::new();
+        clock.set_clock_type(gst::ClockType::Monotonic);
+        pipeline.use_clock(Some(&clock));
+        let source = gst::ElementFactory::make("videotestsrc")
+            .property("is-live", true)
+            .build()
+            .unwrap();
+        let enabled = Arc::new(AtomicBool::new(true));
+        let is_accepted = enabled.clone();
+        let weak_source = source.downgrade();
+        source.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            if is_accepted.load(Ordering::Relaxed) {
+                if let Some(src) = weak_source.upgrade() {
+                    gst::log::DebugCategory::get("v4l2src").unwrap().log(Some(&src), gst::DebugLevel::Debug,
+                        glib::gstr!("fake-camera"), "create", 1,
+                        format_args!("ts: 0:00:01.000000000 now 0:00:01.020000000 delay 0:00:00.020000000"));
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
+        let guard = TimestampGuard::install(&source).unwrap();
+        let caps = gst::Caps::builder("video/x-raw")
+            .field("format", "UYVY")
+            .field("width", 64i32)
+            .field("height", 48i32)
+            .field("framerate", gst::Fraction::new(30, 1))
+            .build();
+        let filter = gst::ElementFactory::make("capsfilter")
+            .property("caps", &caps)
+            .build()
+            .unwrap();
+        let sink = gst_app::AppSink::builder().sync(false).build();
+        let selector = gst::ElementFactory::make("input-selector")
+            .property("sync-streams", false)
+            .build()
+            .unwrap();
+        wire_frames(&sink, frames, 64, 48, Some(guard));
+        pipeline
+            .add_many([&source, &selector, &filter, sink.upcast_ref()])
+            .unwrap();
+        gst::Element::link_many([&source, &selector, &filter, sink.upcast_ref()]).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let reader = duck_frame_ring::Reader::open(&path).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut last_seq = 0;
+        let mut last_ns = 0;
+        while last_seq < 4 && std::time::Instant::now() < deadline {
+            if let Some(frame) = reader.latest() {
+                if frame.sequence > last_seq {
+                    assert_eq!(frame.timestamp_flags, duck_frame_ring::TIMESTAMP_DRIVER);
+                    assert!(frame.capture_ns > last_ns);
+                    last_seq = frame.sequence;
+                    last_ns = frame.capture_ns;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        assert!(last_seq >= 4);
+        enabled.store(false, Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut invalid_seen = false;
+        while std::time::Instant::now() < deadline {
+            if let Some(frame) = reader.latest() {
+                if frame.sequence > last_seq
+                    && frame.timestamp_flags == duck_frame_ring::TIMESTAMP_INVALID
+                {
+                    assert_eq!(frame.capture_ns, 0);
+                    invalid_seen = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        pipeline.set_state(gst::State::Null).unwrap();
+        assert!(
+            invalid_seen,
+            "missing driver evidence must not be labeled driver"
+        );
     }
 
     /// **A reader gets a frame out of the real pipeline.** The rendezvous tests below stand in
@@ -2628,6 +2894,7 @@ mod tests {
             &producer,
             &settings,
             crate::turn::Relays::empty(),
+            false,
         )
         .expect("the pipeline starts on the test pattern");
 

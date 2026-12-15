@@ -17,6 +17,7 @@ fn main() {
                 format: u32::from_le_bytes(*b"GREY"),
                 exposure_lines: 0,
                 gain: 0,
+                timestamp_flags: duck_frame_ring::TIMESTAMP_DRIVER,
                 data: vec![i as u8; 8192],
             })
             .unwrap();

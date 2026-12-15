@@ -1,6 +1,6 @@
 # duckframes (experimental)
 
-This is a shared GREY image ring fed by mediad's existing UYVY appsink. It is disabled by default. **This version does not provide capture/exposure timestamps:** all timing and control fields are zero (unknown); do not use it for camera/state alignment. The 960x540/15 fps CPU cost and coexistence with real WebRTC and the detector have not been measured.
+This is a shared GREY image ring fed by mediad's existing UYVY appsink. It is disabled by default. Protocol v2 supplies `capture_ns` on CLOCK_MONOTONIC with `timestamp_flags`: `TIMESTAMP_DRIVER=1` means the camera source reported accepting its driver timestamp and the reconstructed PTS passed the age check; `TIMESTAMP_INVALID=4` or `TIMESTAMP_UNKNOWN=0` means the time is zero and unusable. `TIMESTAMP_ESTIMATED=2` is reserved. The time is reconstructed from PTS and may differ slightly from the literal V4L2 timestamp. Exposure start/end and AE settings remain unknown (zero), so capture time is not an exposure midpoint. The new timestamp path, 960x540/15 fps CPU cost, and coexistence with real WebRTC/detector have not yet been tested on the robot.
 
 Start mediad with `--frame-ring-path /dev/shm/duckframes.ring`. On its local `media.frame` Unix socket, send one JSON line:
 
@@ -16,6 +16,6 @@ Set `control_core` to the *actual* control core to exclude it from the raw-appsi
 
 Run the example with `PYTHONPATH=clients/python python -m duckframes.example /dev/shm/duckframes.ring`. `Reader.latest()` returns a dict containing immutable `data` bytes, width, height, stride, fourcc, sequence and metadata, or `None` if all slots were unstable/empty. Rows may be consumed with NumPy as `numpy.frombuffer(frame["data"], dtype=numpy.uint8).reshape(frame["height"], frame["stride"])`. Each returned image is a copy. Python uses `libatomic.so.1` and Linux expedited membarrier for the required cross-process ordering, and currently supports x86_64 and aarch64 only; it fails explicitly if those facilities are unavailable.
 
-Reopen readers after ring reconfiguration or mediad restart; their old mappings are intentionally not truncated and will remain stale. No notification or automatic reconnect is implemented. A rate lower than requested can result from the input rate or dropped frames. The Rust reader/writer lives in `duck-frame-ring`.
+Ring v2 readers reject v1 files and vice versa. Driver provenance requires per-buffer positive evidence from GStreamer 1.26 v4l2src DEBUG diagnostics; if its format or timing changes, frames fail closed as INVALID. This diagnostic logging contributes to CPU use. Reopen readers after ring reconfiguration or mediad restart; their old mappings are intentionally not truncated and will remain stale. No notification or automatic reconnect is implemented. A rate lower than requested can result from the input rate or dropped frames. The Rust reader/writer lives in `duck-frame-ring`.
 
 Host test: `cargo build -p duck-frame-ring --example fake` followed by `PYTHONPATH=clients/python DUCK_FRAME_FAKE="$CARGO_TARGET_DIR/debug/examples/fake" python -m unittest duckframes.test_ring -v`.

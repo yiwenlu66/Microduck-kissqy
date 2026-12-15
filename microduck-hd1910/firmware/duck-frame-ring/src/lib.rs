@@ -1,4 +1,4 @@
-//! Shared camera frames. Version 1 uses native little-endian, aligned 64-bit atomics.
+//! Shared camera frames. Version 2 uses native little-endian, aligned 64-bit atomics.
 //! Single writer; readers receive owned copies and never hold a slot hostage.
 #![cfg(target_os = "linux")]
 use std::{
@@ -11,8 +11,8 @@ use std::{
 };
 
 const HEADER: usize = 64;
-const SLOT_HEADER: usize = 64;
-const MAGIC: &[u8; 8] = b"DUCKFRM1";
+const SLOT_HEADER: usize = 72;
+const MAGIC: &[u8; 8] = b"DUCKFRM2";
 const PROT_READ: i32 = 1;
 const PROT_WRITE: i32 = 2;
 const MAP_SHARED: i32 = 1;
@@ -75,6 +75,12 @@ impl Drop for Mapping {
     }
 }
 
+/// Capture time provenance. Driver means reconstructed from a camera PTS; see mediad docs.
+pub const TIMESTAMP_UNKNOWN: u32 = 0;
+pub const TIMESTAMP_DRIVER: u32 = 1;
+pub const TIMESTAMP_ESTIMATED: u32 = 2;
+pub const TIMESTAMP_INVALID: u32 = 4;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub sequence: u64,
@@ -90,6 +96,8 @@ pub struct Frame {
     pub format: u32,
     pub exposure_lines: u32,
     pub gain: u32,
+    /// One of the TIMESTAMP_* provenance values.
+    pub timestamp_flags: u32,
     pub data: Vec<u8>,
 }
 
@@ -143,7 +151,7 @@ impl Writer {
             let map = Mapping::new(&file, len, true)?;
             let mut header = [0u8; HEADER];
             header[..8].copy_from_slice(MAGIC);
-            header[8..12].copy_from_slice(&1u32.to_le_bytes());
+            header[8..12].copy_from_slice(&2u32.to_le_bytes());
             header[12..16].copy_from_slice(&slots.to_le_bytes());
             header[16..20].copy_from_slice(&capacity.to_le_bytes());
             header[20..24].copy_from_slice(&(slot_size as u32).to_le_bytes());
@@ -191,6 +199,7 @@ impl Writer {
             (44, frame.format),
             (48, frame.exposure_lines),
             (52, frame.gain),
+            (56, frame.timestamp_flags),
         ] {
             h[off..off + 4].copy_from_slice(&v.to_le_bytes());
         }
@@ -219,7 +228,7 @@ impl Reader {
         let map = Mapping::new(&file, len, false)?;
         let mut h = [0; HEADER];
         map.get(0, &mut h);
-        if &h[..8] != MAGIC || u32_at(&h, 8) != 1 {
+        if &h[..8] != MAGIC || u32_at(&h, 8) != 2 {
             return Err(invalid("unknown ring version"));
         }
         let slots = u32_at(&h, 12);
@@ -274,6 +283,7 @@ impl Reader {
                 format: u32_at(&h, 44),
                 exposure_lines: u32_at(&h, 48),
                 gain: u32_at(&h, 52),
+                timestamp_flags: u32_at(&h, 56),
                 data,
             };
             if best.as_ref().is_none_or(|old: &Frame| old.sequence < id) {
@@ -304,6 +314,7 @@ mod tests {
                 format: u32::from_le_bytes(*b"GREY"),
                 exposure_lines: 0,
                 gain: 0,
+                timestamp_flags: TIMESTAMP_UNKNOWN,
                 data: vec![1; 4],
             })
             .unwrap();
@@ -334,6 +345,7 @@ mod tests {
                             assert!(f.sequence >= last);
                             last = f.sequence;
                             assert_eq!(f.capture_ns, f.sequence * 1000);
+                            assert_eq!(f.timestamp_flags, TIMESTAMP_DRIVER);
                             assert!(f.data.iter().all(|b| *b == f.sequence as u8));
                         }
                     }
@@ -353,6 +365,7 @@ mod tests {
                     format: u32::from_le_bytes(*b"GREY"),
                     exposure_lines: 0,
                     gain: 0,
+                    timestamp_flags: TIMESTAMP_DRIVER,
                     data: vec![i as u8; 8192],
                 })
                 .unwrap();

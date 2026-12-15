@@ -8,6 +8,13 @@ import unittest
 from . import Reader
 
 class CrossProcessTest(unittest.TestCase):
+    def test_v1_is_rejected(self):
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(b"DUCKFRM1" + bytes(56))
+            f.flush()
+            with self.assertRaisesRegex(ValueError, "unknown frame ring version"):
+                Reader(f.name)
+
     def test_fake_writer_and_concurrent_readers(self):
         binary = os.environ["DUCK_FRAME_FAKE"]
         with tempfile.TemporaryDirectory() as d:
@@ -28,6 +35,7 @@ class CrossProcessTest(unittest.TestCase):
                                 if f and f["sequence"] > previous:
                                     previous = f["sequence"]
                                     self.assertEqual(f["capture_ns"], previous * 1_000_000)
+                                    self.assertEqual(f["timestamp_flags"], 1)
                                     self.assertEqual(f["data"], bytes([previous % 256]) * 8192)
                                     count += 1
                             counts.append(count)

@@ -38,6 +38,7 @@ struct Active {
     height: u32,
     period: Duration,
     deadline: Option<Instant>,
+    last_capture_ns: u64,
     priority_set: bool,
     control_core: Option<usize>,
     _lease: Option<crate::capture::Lease>,
@@ -104,17 +105,25 @@ impl Ring {
             height,
             period: Duration::from_secs_f64(1.0 / f64::from(fps)),
             deadline: None,
+            last_capture_ns: 0,
             priority_set: false,
             control_core: config.control_core,
             _lease: capture.map(|c| c.acquire()),
         });
         self.running.store(true, Ordering::Release);
         Ok(
-            serde_json::json!({"enabled":true, "path":path, "width":width, "height":height, "fps":fps, "format":"GREY", "timestamp":"unknown"}),
+            serde_json::json!({"enabled":true, "path":path, "width":width, "height":height, "fps":fps, "format":"GREY", "timestamp":"driver-when-validated"}),
         )
     }
     /// Called on the leaky raw-branch thread; leaves capture unblocked during configuration.
-    pub fn feed(&self, source: &[u8], width: u32, height: u32, stride: usize) {
+    pub fn feed(
+        &self,
+        source: &[u8],
+        width: u32,
+        height: u32,
+        stride: usize,
+        timestamp: (u64, u32),
+    ) {
         let Ok(mut inner) = self.inner.try_lock() else {
             return;
         };
@@ -159,9 +168,16 @@ impl Ring {
                     source[row + (x * width as usize / active.width as usize) * 2 + 1];
             }
         }
+        let timestamp = if timestamp.1 == duck_frame_ring::TIMESTAMP_DRIVER
+            && timestamp.0 <= active.last_capture_ns
+        {
+            (0, duck_frame_ring::TIMESTAMP_INVALID)
+        } else {
+            timestamp
+        };
         let frame = Frame {
             sequence: 0,
-            capture_ns: 0,
+            capture_ns: timestamp.0,
             exposure_start_ns: 0,
             exposure_end_ns: 0,
             width: active.width,
@@ -170,10 +186,14 @@ impl Ring {
             format: u32::from_le_bytes(*b"GREY"),
             exposure_lines: 0,
             gain: 0,
+            timestamp_flags: timestamp.1,
             data,
         };
         match active.writer.write(&frame) {
             Ok(_) => {
+                if timestamp.1 == duck_frame_ring::TIMESTAMP_DRIVER {
+                    active.last_capture_ns = timestamp.0;
+                }
                 let deadline = active.deadline.unwrap_or(now);
                 let next = deadline + active.period;
                 active.deadline = Some(if next <= now {
@@ -227,7 +247,7 @@ mod tests {
         )
         .unwrap();
         let source: Vec<u8> = (0..16).flat_map(|y| [128, y]).collect();
-        ring.feed(&source, 4, 4, 8);
+        ring.feed(&source, 4, 4, 8, (0, duck_frame_ring::TIMESTAMP_UNKNOWN));
         let f = duck_frame_ring::Reader::open(&path)
             .unwrap()
             .latest()
