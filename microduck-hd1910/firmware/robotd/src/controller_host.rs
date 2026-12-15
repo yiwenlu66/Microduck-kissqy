@@ -22,6 +22,7 @@ use duck_control::safety::{DEFAULT_CUSTOM_MAX_RATE_RAD_S, Safety};
 use duck_ipc_proto as proto;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::command_outcome::CommandOutcome;
 use crate::recorder::{DEFAULT_RECORDER_CAPACITY, Record, Recorder};
 use crate::shm::{
     CmdShm, FEATURE_LOCKSTEP, FEATURE_MEASURES_LOAD, FEATURE_MEASURES_VELOCITY,
@@ -976,7 +977,7 @@ impl ControllerHost {
         sensors: Option<&Sensors>,
         sensors_fresh: bool,
         t_read_ns: u64,
-        last_targets_rad: [f64; NUM_JOINTS],
+        command: CommandOutcome,
         gates: LoopGates,
     ) {
         let mut features = FEATURE_LOCKSTEP | FEATURE_PER_JOINT_GAINS;
@@ -1030,7 +1031,7 @@ impl ControllerHost {
             mode_code,
             flags,
             sensors,
-            last_targets_rad,
+            command,
             self.confirmed_gains,
         );
         plane.state_shm().publish(&payload);
@@ -1464,8 +1465,7 @@ impl ControllerHost {
         sensors: Option<&Sensors>,
         sensors_fresh: bool,
         t_read_ns: u64,
-        t_apply_ns: u64,
-        targets: [f64; NUM_JOINTS],
+        command: CommandOutcome,
         gates: LoopGates,
     ) {
         let Some(rec) = &self.recorder else {
@@ -1502,12 +1502,11 @@ impl ControllerHost {
             gates.tick,
             t_read_ns,
             t_recv_ns,
-            t_apply_ns,
             mode_code,
             self.owned_mask(),
             flags,
             sensors,
-            targets,
+            command,
             self.confirmed_gains,
         ));
     }
@@ -1849,13 +1848,27 @@ impl ControllerHost {
 
     /// Confirm custom gains only after [`Safety::apply_custom`] succeeds without
     /// a fall gate.
-    pub fn on_custom_apply_ok(&mut self, cmd: &Command, fall_gated: bool) {
+    pub fn on_custom_apply_ok(&mut self, cmd: &Command, fall_gated: bool, transmitted: [f64; NUM_JOINTS]) {
+        self.manager.anchor_output(transmitted);
+        if let Some(last) = self.last_command.as_mut() {
+            for (j, position) in last.joints.iter_mut().zip(transmitted) { j.position_rad = position; }
+        }
         if !fall_gated {
             self.confirmed_gains = Some(cmd.joints.map(|j| j.gains));
         }
     }
 
-    pub fn on_custom_apply_err(&mut self, err: &str) {
+    pub fn requested_targets(&self) -> Option<[f64; NUM_JOINTS]> {
+        self.manager.requested_command().map(|cmd| cmd.joints.map(|j| j.position_rad))
+    }
+
+    pub fn on_custom_apply_err(&mut self, err: &str, anchor: Option<[f64; NUM_JOINTS]>) {
+        if let Some(anchor) = anchor {
+            self.manager.anchor_output(anchor);
+            if let Some(last) = self.last_command.as_mut() {
+                for (j, position) in last.joints.iter_mut().zip(anchor) { j.position_rad = position; }
+            }
+        }
         self.last_error = Some(err.to_owned());
     }
 

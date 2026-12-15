@@ -15,9 +15,9 @@ import time
 from dataclasses import dataclass
 from typing import Sequence
 
-SHM_ABI_VERSION = 1
-SHM_STATE_MAGIC = b"DUCKST01"
-SHM_CMD_MAGIC = b"DUCKCM01"
+SHM_ABI_VERSION = 2
+SHM_STATE_MAGIC = b"DUCKST02"
+SHM_CMD_MAGIC = b"DUCKCM02"
 NUM_JOINTS = 15
 ALL_JOINTS_MASK = (1 << NUM_JOINTS) - 1
 
@@ -140,6 +140,27 @@ class StateHeader(ctypes.LittleEndianStructure):
     ]
 
 
+# Per-tick command outcome flags; TRANSMITTED_VALID survives failed/blocked ticks.
+COMMAND_TRANSMITTED = 1 << 0
+COMMAND_FAILED = 1 << 1
+COMMAND_BLOCKED = 1 << 2
+COMMAND_TRANSMITTED_VALID = 1 << 3
+COMMAND_BOUNDED = 1 << 4
+COMMAND_BACKEND_ADJUSTED = 1 << 5
+
+
+class CommandOutcome(ctypes.LittleEndianStructure):
+    _fields_ = [
+        ("requested_targets_rad", ctypes.c_double * NUM_JOINTS),
+        ("bounded_targets_rad", ctypes.c_double * NUM_JOINTS),
+        ("transmitted_targets_rad", ctypes.c_double * NUM_JOINTS),
+        ("t_apply_ns", ctypes.c_uint64),
+        ("applied_tick", ctypes.c_uint64),
+        ("flags", ctypes.c_uint32),
+        ("_pad", ctypes.c_uint32),
+    ]
+
+
 class StatePayload(ctypes.LittleEndianStructure):
     _fields_ = [
         ("generation", ctypes.c_uint64),
@@ -153,14 +174,13 @@ class StatePayload(ctypes.LittleEndianStructure):
         ("positions_rad", ctypes.c_double * NUM_JOINTS),
         ("velocities_rad_s", ctypes.c_double * NUM_JOINTS),
         ("currents_ma", ctypes.c_double * NUM_JOINTS),
-        ("last_targets_rad", ctypes.c_double * NUM_JOINTS),
+        ("command", CommandOutcome),
         ("gyro_rad_s", ctypes.c_double * 3),
         ("gravity", ctypes.c_double * 3),
         ("quat_wxyz", ctypes.c_double * 4),
         ("confirmed_kp", ctypes.c_uint8 * 16),
         ("confirmed_kd", ctypes.c_uint8 * 16),
         ("confirmed_torque_limit", ctypes.c_uint16 * 16),
-        ("reserved", ctypes.c_uint64 * 3),
     ]
 
 
@@ -231,7 +251,7 @@ assert ctypes.sizeof(StateHeader) == 64
 assert StateRegion.slot.offset == 64
 assert StateSlot.seq.offset == 0
 assert StateSlot.payload.offset == 8
-assert STATE_REGION_SIZE == 768
+assert STATE_REGION_SIZE == 1008
 
 assert ctypes.sizeof(CmdHeader) == 64
 assert CmdRegion.slot.offset == 64
@@ -270,7 +290,12 @@ class StateSnapshot:
     positions_rad: tuple[float, ...]
     velocities_rad_s: tuple[float, ...]
     currents_ma: tuple[float, ...]
-    last_targets_rad: tuple[float, ...]
+    requested_targets_rad: tuple[float, ...]
+    bounded_targets_rad: tuple[float, ...]
+    transmitted_targets_rad: tuple[float, ...]
+    t_apply_ns: int
+    applied_tick: int
+    command_flags: int
     gyro_rad_s: tuple[float, float, float]
     gravity: tuple[float, float, float]
     quat_wxyz: tuple[float, float, float, float]
@@ -378,7 +403,12 @@ class StateReader:
                     positions_rad=tuple(float(p.positions_rad[i]) for i in range(NUM_JOINTS)),
                     velocities_rad_s=tuple(float(p.velocities_rad_s[i]) for i in range(NUM_JOINTS)),
                     currents_ma=tuple(float(p.currents_ma[i]) for i in range(NUM_JOINTS)),
-                    last_targets_rad=tuple(float(p.last_targets_rad[i]) for i in range(NUM_JOINTS)),
+                    requested_targets_rad=tuple(p.command.requested_targets_rad),
+                    bounded_targets_rad=tuple(p.command.bounded_targets_rad),
+                    transmitted_targets_rad=tuple(p.command.transmitted_targets_rad),
+                    t_apply_ns=int(p.command.t_apply_ns),
+                    applied_tick=int(p.command.applied_tick),
+                    command_flags=int(p.command.flags),
                     gyro_rad_s=(float(p.gyro_rad_s[0]), float(p.gyro_rad_s[1]), float(p.gyro_rad_s[2])),
                     gravity=(float(p.gravity[0]), float(p.gravity[1]), float(p.gravity[2])),
                     quat_wxyz=(

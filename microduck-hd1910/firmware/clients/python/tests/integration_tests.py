@@ -35,6 +35,8 @@ sys.path.insert(0, str(FW_DIR / "tools" / "feetech-emu"))
 
 from duckctrl import ALL_JOINTS_MASK, Client, NUM_JOINTS
 from duckctrl.client import RpcError
+from duckctrl.recorder import read_records
+from duckctrl.shm import COMMAND_FAILED, COMMAND_TRANSMITTED, COMMAND_BACKEND_ADJUSTED
 import duckctrl.shm as shm_module
 
 
@@ -153,8 +155,8 @@ def run_fake_suite(robotd_bin: Path) -> None:
             hello = c1.hello()
             assert hello["api_version"] == 43
             layout = c1.layout()
-            assert layout["abi_version"] == 1
-            assert layout["state_size"] == 768 and layout["cmd_size"] == 320
+            assert layout["abi_version"] == 2
+            assert layout["state_size"] == 1008 and layout["cmd_size"] == 320
             c1.open_state()
 
             for hz in (75, 125, 500):
@@ -236,7 +238,7 @@ def run_fake_suite(robotd_bin: Path) -> None:
                 a.write(goal)
                 time.sleep(0.22)
                 snap = c1.read_state()
-                assert abs(snap.last_targets_rad[0] - goal[0]) < 0.01, snap.last_targets_rad[0]
+                assert abs(snap.transmitted_targets_rad[0] - goal[0]) < 0.01, snap.transmitted_targets_rad[0]
                 assert c1.set_mode("builtin-policy")["accepted"]
 
             # A newly sequenced frame must still be fresh at publication.
@@ -244,19 +246,19 @@ def run_fake_suite(robotd_bin: Path) -> None:
                 assert c1.set_mode("external", max_rate_rad_s=10)["accepted"]
                 time.sleep(0.08)
                 snap = c1.read_state()
-                before = snap.last_targets_rad[0]
+                before = snap.transmitted_targets_rad[0]
                 goal = list(snap.positions_rad)
                 goal[0] = before - 0.2
                 write_with_timestamp(a, goal, 1)
                 time.sleep(0.10)
-                assert abs(c1.read_state().last_targets_rad[0] - before) < 0.01
+                assert abs(c1.read_state().transmitted_targets_rad[0] - before) < 0.01
                 write_with_timestamp(a, goal, time.monotonic_ns() + 200_000_000)
                 # An initially future-dated frame must not become valid just by waiting.
                 time.sleep(0.30)
-                assert abs(c1.read_state().last_targets_rad[0] - before) < 0.01
+                assert abs(c1.read_state().transmitted_targets_rad[0] - before) < 0.01
                 a.write(goal)
                 time.sleep(0.08)
-                assert abs(c1.read_state().last_targets_rad[0] - goal[0]) < 0.01
+                assert abs(c1.read_state().transmitted_targets_rad[0] - goal[0]) < 0.01
                 assert c1.set_mode("builtin-policy")["accepted"]
 
             # An explicit production-age limit overrides the two-period default.
@@ -268,12 +270,12 @@ def run_fake_suite(robotd_bin: Path) -> None:
                 goal[0] += 0.15
                 write_with_timestamp(a, goal, time.monotonic_ns() - 200_000_000)
                 time.sleep(0.08)
-                assert abs(c1.read_state().last_targets_rad[0] - goal[0]) < 0.01
+                assert abs(c1.read_state().transmitted_targets_rad[0] - goal[0]) < 0.01
                 old_goal = list(goal)
                 old_goal[0] -= 0.3
                 write_with_timestamp(a, old_goal, time.monotonic_ns() - 600_000_000)
                 time.sleep(0.08)
-                assert abs(c1.read_state().last_targets_rad[0] - goal[0]) < 0.01
+                assert abs(c1.read_state().transmitted_targets_rad[0] - goal[0]) < 0.01
                 assert c1.set_mode("builtin-policy")["accepted"]
 
             # Claim joints 0 and 5 (mask = 0b100001) on c1.
@@ -357,8 +359,9 @@ def run_fake_suite(robotd_bin: Path) -> None:
             r_stop = c1.recorder_stop()
             assert r_stop["accepted"] and not r_stop["active"] and r_stop["written"] >= 15, r_stop
             raw = rec_path.read_bytes()
-            assert raw[:8] == b"DUCKRC01"
-            assert len(raw) == 32 + r_stop["written"] * 672, (len(raw), r_stop["written"])
+            assert raw[:8] == b"DUCKRC02"
+            assert len(raw) == 32 + r_stop["written"] * 928, (len(raw), r_stop["written"])
+            assert len(read_records(rec_path)) == r_stop["written"]
 
             # robot.relax overrides custom mode immediately -> limp.
             assert c1.relax()["accepted"]
@@ -512,9 +515,10 @@ device = "default"
             # pitch trim at HOME stiffness, plus a gentle head nod on neck_pitch joint 5).
             hold_pose = list(snap.positions_rad)
             with client.claim(ALL_JOINTS_MASK, ttl_ticks=60, max_age_ticks=5, sync_mode="latest") as lease:
+                entry_tick = client.read_state().tick
                 res = client.set_mode("external", max_rate_rad_s=7.5)
                 assert res["accepted"] and res["mode"] == "external", res
-                snap = client.wait_next_tick(snap.tick)
+                snap = client.wait_next_tick(entry_tick)
                 kp = [max(1, k) for k in snap.confirmed_kp]
                 kd = list(snap.confirmed_kd)
                 tl = [max(200, t) for t in snap.confirmed_torque_limit]
@@ -768,6 +772,49 @@ device = "default"
                 time.sleep(0.05)
             assert snap and snap.ready
 
+            # Recorder must describe actual wire outcomes, not unsent requests.
+            rec_path = tmpdir / "wire-outcomes.bin"
+            assert client.recorder_start(str(rec_path))["accepted"]
+            with client.claim(1 << 8, ttl_ticks=200, max_age_ticks=100) as lease:
+                assert client.set_mode("external")["accepted"]
+                target = list(client.read_state().positions_rad)
+                target[8] = 0.1
+                ctl({"op": "fault", "kind": "missing", "id": 33, "opcode": 130, "address": 48, "count": 1})
+                fault_start = time.monotonic_ns()
+                lease.write(target, kp=9, kd=3, torque_limit=800)
+                time.sleep(0.15)
+                target[8] = 0.8  # inside generic +/-pi, beyond calibrated head limit
+                clamp_start = time.monotonic_ns()
+                for _ in range(15):
+                    lease.write(target, kp=9, kd=3, torque_limit=800)
+                    time.sleep(0.02)
+                clamp_end = time.monotonic_ns()
+                assert client.recorder_stop()["accepted"]
+                rows = [vars(r) for r in read_records(rec_path)]
+                events = [e for e in map(json.loads, wire_log.read_text().splitlines()) if e.get("event") == "request"]
+                gain_read = next(e for e in events if e.get("monotonic_ns",0)>=fault_start and e.get("address")==48 and e.get("instruction")=="SYNC_READ")
+                failed = [r for r in rows if r["t_read_ns"] <= gain_read["monotonic_ns"]][-1]
+                assert failed["t_apply_ns"] < gain_read["monotonic_ns"], "unsent failed tick reported applied"
+                assert failed["command_flags"] & COMMAND_FAILED
+                assert not failed["command_flags"] & COMMAND_TRANSMITTED
+                assert failed["applied_tick"] < failed["tick"]
+                window = [e for e in events if failed["t_read_ns"] <= e["monotonic_ns"] < next(r["t_read_ns"] for r in rows if r["tick"]>failed["tick"])]
+                assert not any(e.get("address")==42 and e.get("instruction")=="SYNC_WRITE" for e in window), window
+                goals = [(e["monotonic_ns"],r["goal_raw"]) for e in events if clamp_start <= e["monotonic_ns"] <= clamp_end and e.get("address")==42 and e.get("instruction")=="SYNC_WRITE" for r in e["writes"] if r["id"]==33]
+                assert goals
+                # ID33 calibration zero=2017, direction=-1, 4096 counts/revolution.
+                transmitted = (2017-goals[-1][1])*math.tau/4096
+                recorded = [r for r in rows if clamp_start <= r["t_read_ns"] <= clamp_end][-1]
+                assert abs(recorded["transmitted_targets_rad"][8]-transmitted)<1e-9, (recorded, transmitted)
+                assert recorded["requested_targets_rad"][8] == 0.8
+                assert recorded["command_flags"] & COMMAND_BACKEND_ADJUSTED
+                snap = client.read_state()
+                assert abs(snap.transmitted_targets_rad[8] - transmitted) < 1e-9
+                assert snap.command_flags & COMMAND_TRANSMITTED
+                assert snap.applied_tick == snap.tick and snap.t_apply_ns <= snap.t_publish_ns
+                assert client.set_mode("builtin-policy")["accepted"]
+                time.sleep(1.0)
+
             # Custom P8/D3/800 must be restored during an explicit HOME ramp.
             with client.claim(ALL_JOINTS_MASK, ttl_ticks=200, max_age_ticks=20) as lease:
                 assert client.set_mode("external")["accepted"]
@@ -928,9 +975,10 @@ device = "default"
             # joint 0 (ID 20: kp=12, kd=4, limit=800) and joint 2 (ID 22: kp=9, kd=2, limit=750).
             custom_start_ns = time.monotonic_ns()
             with client.claim(ALL_JOINTS_MASK, ttl_ticks=80, max_age_ticks=5) as lease:
+                entry_tick = client.read_state().tick
                 res = client.set_mode("external", max_rate_rad_s=7.5)
                 assert res["accepted"] and res["mode"] == "external", res
-                snap = client.wait_next_tick(snap.tick)
+                snap = client.wait_next_tick(entry_tick)
                 assert snap.confirmed_kp[0] == 5 and snap.confirmed_kd[0] == 0
 
                 target = list(snap.positions_rad)
@@ -941,9 +989,18 @@ device = "default"
                 kp[0], kd[0], tl[0] = 12, 4, 800
                 kp[2], kd[2], tl[2] = 9, 2, 750
 
-                for _ in range(15):
+                # Keep producing fresh frames until confirmed, rather than stop
+                # publishing during a host/PTy scheduling pause and test a stale frame.
+                deadline = time.monotonic() + 2.0
+                writes_sent = 0
+                while time.monotonic() < deadline:
                     lease.write(target, kp=kp, kd=kd, torque_limit=tl)
+                    writes_sent += 1
                     time.sleep(0.02)
+                    latest = client.read_state()
+                    if writes_sent >= 15 and latest.confirmed_kp[0] == 12:
+                        break
+                assert latest.confirmed_kp[0] == 12, (latest, client.health())
 
                 # Verify real emulator register state on all 15 servos!
                 st_custom = ctl({"op": "status"})

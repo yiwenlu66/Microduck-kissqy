@@ -23,6 +23,7 @@ mod chorale;
 mod communication_stats;
 mod control;
 mod controller_host;
+mod command_outcome;
 mod policy_clock;
 mod feetech_commissioning;
 mod feetech_read_only;
@@ -2562,7 +2563,7 @@ async fn control_loop<T: RobotIo>(
     let raw_port: Arc<str> = Arc::from(params.bus.port.as_str());
     let mut raw_models = raw_stream::ModelCache::default();
     let mut motion_report_started = false;
-    let mut last_applied_targets = hold;
+    let mut command_outcome = command_outcome::CommandOutcome::default();
     while !state.shutdown.load(Ordering::Relaxed) {
         ticker.tick().await;
         let tick_start = Instant::now();
@@ -3808,15 +3809,6 @@ async fn control_loop<T: RobotIo>(
             torque_unknown: bringup == Bringup::TorqueUnknown,
             ..loop_gates
         };
-        controller_host.publish_state_shm(
-            &state.controller_plane,
-            &safety,
-            sensors.as_ref(),
-            fresh.is_some(),
-            sensors_read_ns,
-            last_applied_targets,
-            shm_gates,
-        );
         controller_host.wait_lockstep_if_needed(loop_gates.tick, tick_start, period);
 
         let driving = !custom_mode
@@ -4184,6 +4176,8 @@ async fn control_loop<T: RobotIo>(
                 targets[duck_control::model::MOUTH_INDEX];
         }
 
+        let requested_targets = if custom_mode { controller_host.requested_targets().unwrap_or(targets) } else { targets };
+
         // Expose the same per-joint hold targets enforced by the Feetech writer.
         // This hardware-adapter extension does not reset the policy controller.
         if targets.iter().all(|v| v.is_finite()) {
@@ -4208,7 +4202,17 @@ async fn control_loop<T: RobotIo>(
             let step = if feetech { (step - std::f64::consts::TAU / 8192.0 - 1e-12).max(0.0) } else { step };
             (targets, handback_complete) = controller_host.limit_handback(targets, step);
         }
-        if startup_pose_ready && !controller_host.blocks_normal_goals() {
+        let bounded_targets = if let Some(cmd) = custom_command.as_ref() {
+            if loop_gates.fallen || controller_host.fall_restore_pending() { targets }
+            else { safety.bounded_custom_targets(cmd, measured_dt) }
+        } else { targets };
+        let bounded_targets = if bounded_targets.iter().all(|v| v.is_finite()) {
+            bounded_targets.map(|v| v.clamp(duck_control::safety::ACTUATOR_MIN, duck_control::safety::ACTUATOR_MAX))
+        } else { hold };
+        command_outcome.begin(requested_targets, bounded_targets);
+        // Feetech silently suppresses goals while disabled; that is blocked, not sent.
+        if startup_pose_ready && !controller_host.blocks_normal_goals()
+            && (!feetech || safety.confirmed_torque() == Some(true)) {
             if let Some(cmd) = custom_command {
                 let fall_pending = controller_host.fall_restore_pending();
                 let result = if fall_pending && !loop_gates.fallen {
@@ -4219,40 +4223,50 @@ async fn control_loop<T: RobotIo>(
                 match result {
                     Ok(applied) => {
                         let fall_gated = applied.limited_by(duck_control::safety::Limit::Fall);
-                        controller_host.on_custom_apply_ok(&cmd, fall_gated || fall_pending);
+                        let transmitted = safety.last_transmitted_targets().expect("successful apply transmits targets");
+                        command_outcome.transmitted(loop_gates.tick, proto::clock::monotonic_ns(), transmitted);
+                        controller_host.on_custom_apply_ok(&cmd, fall_gated || fall_pending, transmitted);
                         if fall_pending {
                             controller_host.restore_after_fall(&mut safety, loop_gates);
                         }
-                        if let Some(applied_targets) = safety.last_custom_targets() {
-                            targets = applied_targets;
-                        }
+                        targets = transmitted;
                         limits.extend(applied.limits);
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "custom bus write failed");
-                        controller_host.on_custom_apply_err(&e.to_string());
+                        command_outcome.failed();
+                        controller_host.on_custom_apply_err(&e.to_string(), safety.last_custom_targets());
                     }
                 }
             } else if !custom_mode {
                 match safety.apply(targets, hold, gain) {
                     Ok(applied) => {
-                        controller_host.on_handback_write(safety.last_transmitted_targets(), handback_complete);
+                        let transmitted = safety.last_transmitted_targets().expect("successful apply transmits targets");
+                        command_outcome.transmitted(loop_gates.tick, proto::clock::monotonic_ns(), transmitted);
+                        targets = transmitted;
+                        controller_host.on_handback_write(Some(transmitted), handback_complete);
                         limits.extend(applied.limits);
                     },
                     // Upstream keeps the last motor goal when a write fails and tries the
                     // next tick. A transport error is not an instruction to drop the robot.
-                    Err(e) => tracing::warn!(error = %e, "bus write failed"),
+                    Err(e) => { command_outcome.failed(); tracing::warn!(error = %e, "bus write failed"); },
                 }
-            }
-        }
-        last_applied_targets = targets;
-        let apply_at = proto::clock::monotonic_ns();
+            } else { command_outcome.blocked(); }
+        } else { command_outcome.blocked(); }
+        controller_host.publish_state_shm(
+            &state.controller_plane,
+            &safety,
+            sensors.as_ref(),
+            fresh.is_some(),
+            sensors_read_ns,
+            command_outcome,
+            shm_gates,
+        );
         controller_host.record_tick(
             sensors.as_ref(),
             fresh.is_some(),
             sensors_read_ns,
-            apply_at,
-            targets,
+            command_outcome,
             shm_gates,
         );
 
@@ -11806,6 +11820,63 @@ mod controller_wiring_tests {
             cmd.joints[duck_control::model::MOUTH_INDEX].gains.kp = self.kp;
             Ok(cmd)
         }
+    }
+
+    struct GainFailureIo { io: FakeIo, failure: Arc<AtomicU64> }
+    impl RobotIo for GainFailureIo {
+        fn read(&mut self) -> duck_control::io::Result<duck_control::Sensors> { self.io.read() }
+        fn write(&mut self, t: &duck_control::io::JointTargets) -> duck_control::io::Result<()> { self.io.write(t) }
+        fn set_gain(&mut self, p: u16) -> duck_control::io::Result<()> { self.io.set_gain(p) }
+        fn set_torque(&mut self, on: bool) -> duck_control::io::Result<()> { self.io.set_torque(on) }
+        fn read_joint_gains(&mut self) -> duck_control::io::Result<[Gains; NUM_JOINTS]> { self.io.read_joint_gains() }
+        fn set_joint_gains(&mut self, gains: &[Gains; NUM_JOINTS]) -> duck_control::io::Result<()> {
+            if self.failure.load(Ordering::SeqCst) == 1 {
+                self.failure.store(proto::clock::monotonic_ns(), Ordering::SeqCst);
+                return Err(duck_control::io::IoError::Simulated);
+            }
+            self.io.set_joint_gains(gains)
+        }
+        fn restore_joint_gains(&mut self) -> duck_control::io::Result<()> { self.io.restore_joint_gains() }
+        fn imu_ready(&self) -> bool { self.io.imu_ready() }
+        fn reboot(&mut self, id: u8) -> duck_control::io::Result<()> { self.io.reboot(id) }
+        fn slow_sensors(&mut self) -> duck_control::io::Result<duck_control::SlowSensors> { self.io.slow_sensors() }
+    }
+    #[tokio::test]
+    async fn failed_gain_confirmation_does_not_advance_applied_record() {
+        let mut params = Params::default();
+        params.policy.enabled = false;
+        params.audio.enabled = false;
+        let state = Arc::new(RobotState::new(&params, Path::new("/test/robotd.toml"), false, false));
+        let intents = Arc::new(Intents::new());
+        let failure = Arc::new(AtomicU64::new(0));
+        let task = tokio::spawn(control_loop(GainFailureIo { io: FakeIo::at(DEFAULT_POSITION), failure: failure.clone() }, state.clone(), intents.clone(), params, PathBuf::from("/nonexistent"), Duration::from_millis(10), Arc::new(|| {})));
+        intents.request_init();
+        let deadline = Instant::now() + HOME_RAMP + Duration::from_secs(2);
+        while !state.homed.load(Ordering::Relaxed) && Instant::now() < deadline { tokio::time::sleep(Duration::from_millis(10)).await; }
+        assert!(state.homed.load(Ordering::Relaxed));
+        state.controller_plane.set_mode(controller_host::ModeRequest::Custom {
+            mode: CtrlMode::External, controller: Box::new(FixedJointTarget { target: 0.6, mouth_target: 0.0, kp: 8 }),
+            owned_mask: controller_host::ALL_JOINTS_MASK, max_rate_rad_s: Some(5.0),
+        }).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("failure.bin");
+        assert!(state.controller_plane.recorder_start(proto::ControllerRecorderStartParams { path: path.to_string_lossy().into_owned(), capacity: Some(256) }).await.accepted);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        failure.store(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(state.controller_plane.recorder_stop().await.accepted);
+        let failed_at = failure.load(Ordering::SeqCst);
+        state.shutdown.store(true, Ordering::Relaxed);
+        task.await.unwrap();
+        assert!(failed_at > 1);
+        let bytes = std::fs::read(path).unwrap();
+        let records: Vec<recorder::Record> = bytes[32..].chunks_exact(std::mem::size_of::<recorder::Record>())
+            .map(|row| unsafe { std::ptr::read_unaligned(row.as_ptr().cast()) }).collect();
+        let failed = records.iter().filter(|r| r.t_read_ns <= failed_at).last().unwrap();
+        assert!(failed.command.t_apply_ns < failed_at, "failed gain tick advanced apply time");
+        assert_ne!(failed.command.flags & command_outcome::FAILED, 0);
+        assert_eq!(failed.command.flags & command_outcome::TRANSMITTED, 0);
+        assert!(failed.command.applied_tick < failed.tick);
     }
 
     #[tokio::test]

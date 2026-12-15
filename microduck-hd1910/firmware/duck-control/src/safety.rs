@@ -510,6 +510,16 @@ impl<T: RobotIo> Safety<T> {
         self.io.read_joint_gains()
     }
 
+    /// Position bound used by custom apply and its stage telemetry, before gains IO.
+    pub fn bounded_custom_targets(&self, command: &crate::controller::Command, dt: Duration) -> [f64; NUM_JOINTS] {
+        let step = self.custom_max_rate_rad_s * crate::controller::bounded_dt(dt).as_secs_f64();
+        std::array::from_fn(|i| {
+            let requested = command.joints[i].position_rad;
+            self.custom_last_applied.map_or(requested, |last|
+                last[i] + (requested - last[i]).clamp(-step, step))
+        })
+    }
+
     /// Apply a custom native gain vector before the position write. An invalid
     /// frame is refused before any gains are changed. Enforces custom-mode fall
     /// gating and target slew limiting; ordinary finite/range handling and backend
@@ -541,27 +551,15 @@ impl<T: RobotIo> Safety<T> {
             let mut applied = self.apply(hold, hold, running_gain)?;
             applied.limits.push(Limit::Fall);
             if hold.iter().all(|v| v.is_finite()) {
-                self.custom_last_applied = Some(hold.map(|v| v.clamp(ACTUATOR_MIN, ACTUATOR_MAX)));
+                self.custom_last_applied = self.last_transmitted;
             }
             return Ok(applied);
         }
         self.runs.fall = 0;
 
         let gains = std::array::from_fn(|i| command.joints[i].gains);
-        let mut targets = std::array::from_fn(|i| command.joints[i].position_rad);
-
-        // Target slew limit (custom modes only).
-        let mut slewed_any = false;
-        if let Some(prev) = self.custom_last_applied {
-            let max_step = self.custom_max_rate_rad_s * crate::controller::bounded_dt(dt).as_secs_f64();
-            for (target, last) in targets.iter_mut().zip(prev) {
-                let bounded = last + (*target - last).clamp(-max_step, max_step);
-                if (bounded - *target).abs() > 0.0 {
-                    slewed_any = true;
-                    *target = bounded;
-                }
-            }
-        }
+        let targets = self.bounded_custom_targets(&command, dt);
+        let slewed_any = targets.iter().zip(command.joints).any(|(bounded, joint)| *bounded != joint.position_rad);
         if slewed_any {
             self.runs.slew += 1;
             if LimitRuns::worth_logging(self.runs.slew) {
@@ -580,7 +578,7 @@ impl<T: RobotIo> Safety<T> {
         if slewed_any {
             applied.limits.push(Limit::Slew);
         }
-        self.custom_last_applied = Some(targets.map(|v| v.clamp(ACTUATOR_MIN, ACTUATOR_MAX)));
+        self.custom_last_applied = self.last_transmitted;
         Ok(applied)
     }
 

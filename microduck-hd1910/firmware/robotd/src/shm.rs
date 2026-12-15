@@ -13,15 +13,16 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 
+use crate::command_outcome::CommandOutcome;
 use duck_control::controller::{Command, Gains, JointCommand};
 use duck_control::io::Sensors;
 use duck_control::model::NUM_JOINTS;
 use tokio::io::{AsyncWriteExt, Interest};
 use tokio::net::unix::OwnedWriteHalf;
 
-pub const SHM_ABI_VERSION: u32 = 1;
-pub const SHM_STATE_MAGIC: [u8; 8] = *b"DUCKST01";
-pub const SHM_CMD_MAGIC: [u8; 8] = *b"DUCKCM01";
+pub const SHM_ABI_VERSION: u32 = 2;
+pub const SHM_STATE_MAGIC: [u8; 8] = *b"DUCKST02";
+pub const SHM_CMD_MAGIC: [u8; 8] = *b"DUCKCM02";
 
 pub const FEATURE_LOCKSTEP: u32 = 1 << 0;
 pub const FEATURE_PER_JOINT_GAINS: u32 = 1 << 1;
@@ -67,14 +68,13 @@ pub struct StatePayload {
     pub positions_rad: [f64; NUM_JOINTS],
     pub velocities_rad_s: [f64; NUM_JOINTS],
     pub currents_ma: [f64; NUM_JOINTS],
-    pub last_targets_rad: [f64; NUM_JOINTS],
+    pub command: CommandOutcome,
     pub gyro_rad_s: [f64; 3],
     pub gravity: [f64; 3],
     pub quat_wxyz: [f64; 4],
     pub confirmed_kp: [u8; 16],
     pub confirmed_kd: [u8; 16],
     pub confirmed_torque_limit: [u16; 16],
-    pub reserved: [u64; 3],
 }
 
 #[repr(C)]
@@ -137,7 +137,7 @@ const _: () = {
     assert!(offset_of!(StateRegion, slot) == 64);
     assert!(offset_of!(StateSlot, seq) == 0);
     assert!(offset_of!(StateSlot, payload) == 8);
-    assert!(size_of::<StateRegion>() == 768);
+    assert!(size_of::<StateRegion>() == 1008);
 
     assert!(size_of::<CmdHeader>() == 64);
     assert!(offset_of!(CmdRegion, slot) == 64);
@@ -284,7 +284,7 @@ impl StateShm {
         active_mode: u32,
         flags: u32,
         sensors: &Sensors,
-        last_targets_rad: [f64; NUM_JOINTS],
+        command: CommandOutcome,
         confirmed_gains: Option<[Gains; NUM_JOINTS]>,
     ) -> StatePayload {
         let mut confirmed_kp = [0u8; 16];
@@ -309,14 +309,13 @@ impl StateShm {
             positions_rad: sensors.positions,
             velocities_rad_s: sensors.velocities,
             currents_ma: sensors.currents_ma,
-            last_targets_rad,
+            command,
             gyro_rad_s: sensors.imu.gyro,
             gravity: sensors.imu.gravity,
             quat_wxyz: sensors.imu.quat,
             confirmed_kp,
             confirmed_kd,
             confirmed_torque_limit,
-            reserved: [0; 3],
         }
     }
 }
@@ -740,7 +739,7 @@ mod tests {
                 4,
                 STATE_FLAG_READY | STATE_FLAG_TORQUE_ON,
                 &Sensors::default(),
-                [0.1; NUM_JOINTS],
+                CommandOutcome { transmitted_targets_rad: [0.1; NUM_JOINTS], ..Default::default() },
                 None,
             );
             shm.publish(&payload);
@@ -766,7 +765,7 @@ mod tests {
                 let p = ptr::read_volatile(ptr::addr_of!((*reg).slot.payload));
                 assert_eq!(p.tick, 10);
                 assert_eq!(p.owned_mask, 0b11);
-                assert_eq!(p.last_targets_rad[0], 0.1);
+                assert_eq!(p.command.transmitted_targets_rad[0], 0.1);
                 libc::munmap(mapped, size_of::<StateRegion>());
             }
         }

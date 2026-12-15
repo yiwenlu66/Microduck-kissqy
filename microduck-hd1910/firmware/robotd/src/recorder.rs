@@ -16,12 +16,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use tokio::sync::oneshot;
 
+use crate::command_outcome::CommandOutcome;
 use duck_control::controller::Gains;
 use duck_control::io::Sensors;
 use duck_control::model::NUM_JOINTS;
 
-pub const RECORDER_MAGIC: [u8; 8] = *b"DUCKRC01";
-pub const RECORDER_VERSION: u32 = 1;
+pub const RECORDER_MAGIC: [u8; 8] = *b"DUCKRC02";
+pub const RECORDER_VERSION: u32 = 2;
 pub const DEFAULT_RECORDER_CAPACITY: usize = 1024;
 
 #[repr(C)]
@@ -40,7 +41,6 @@ pub struct Record {
     pub tick: u64,
     pub t_read_ns: u64,
     pub t_recv_ns: u64,
-    pub t_apply_ns: u64,
     pub mode: u32,
     pub owned_mask: u32,
     pub flags: u32,
@@ -48,7 +48,7 @@ pub struct Record {
     pub positions_rad: [f64; NUM_JOINTS],
     pub velocities_rad_s: [f64; NUM_JOINTS],
     pub currents_ma: [f64; NUM_JOINTS],
-    pub targets_rad: [f64; NUM_JOINTS],
+    pub command: CommandOutcome,
     pub gyro_rad_s: [f64; 3],
     pub gravity: [f64; 3],
     pub quat_wxyz: [f64; 4],
@@ -59,7 +59,7 @@ pub struct Record {
 
 const _: () = {
     assert!(size_of::<FileHeader>() == 32);
-    assert!(size_of::<Record>() == 672);
+    assert!(size_of::<Record>() == 928);
 };
 
 impl Record {
@@ -68,12 +68,11 @@ impl Record {
         tick: u64,
         t_read_ns: u64,
         t_recv_ns: u64,
-        t_apply_ns: u64,
         mode: u32,
         owned_mask: u32,
         flags: u32,
         sensors: &Sensors,
-        targets_rad: [f64; NUM_JOINTS],
+        command: CommandOutcome,
         gains: Option<[Gains; NUM_JOINTS]>,
     ) -> Self {
         let mut kp = [0u8; 16];
@@ -90,7 +89,6 @@ impl Record {
             tick,
             t_read_ns,
             t_recv_ns,
-            t_apply_ns,
             mode,
             owned_mask,
             flags,
@@ -98,7 +96,7 @@ impl Record {
             positions_rad: sensors.positions,
             velocities_rad_s: sensors.velocities,
             currents_ma: sensors.currents_ma,
-            targets_rad,
+            command,
             gyro_rad_s: sensors.imu.gyro,
             gravity: sensors.imu.gravity,
             quat_wxyz: sensors.imu.quat,
@@ -317,12 +315,11 @@ mod tests {
                 tick,
                 tick * 1000,
                 tick * 1000 + 50,
-                tick * 1000 + 90,
                 4,
                 0x7fff,
                 3,
                 &Sensors::default(),
-                [0.25; NUM_JOINTS],
+                CommandOutcome { transmitted_targets_rad: [0.25; NUM_JOINTS], t_apply_ns: tick*1000+90, applied_tick: tick, ..Default::default() },
                 None,
             ));
         }

@@ -93,6 +93,7 @@ pub struct Manager {
     mode: Mode,
     active: Option<Box<dyn Controller + Send>>,
     output: Option<Command>,
+    requested: Option<Command>,
     first_frame: bool,
     max_rate_rad_s: f64,
 }
@@ -108,6 +109,7 @@ impl Manager {
             mode: Mode::Limp,
             active: None,
             output: None,
+            requested: None,
             first_frame: false,
             max_rate_rad_s,
         })
@@ -132,10 +134,12 @@ impl Manager {
         let Some(measured) = Command::measured(state) else {
             self.mode = Mode::Limp;
             self.output = None;
+            self.requested = None;
             return Err("invalid measured pose or gains".into());
         };
         self.mode = Mode::Hold;
         self.output = Some(measured);
+        self.requested = Some(measured);
         if let Err(e) = controller.init(state) {
             controller.stop();
             return Err(e);
@@ -151,10 +155,12 @@ impl Manager {
         let Some(measured) = Command::measured(state) else {
             self.mode = Mode::Limp;
             self.output = None;
+            self.requested = None;
             return Err("invalid measured pose or gains");
         };
         self.mode = Mode::Hold;
         self.output = Some(measured);
+        self.requested = Some(measured);
         Ok(())
     }
 
@@ -163,6 +169,7 @@ impl Manager {
         self.stop_active();
         self.mode = Mode::Limp;
         self.output = None;
+        self.requested = None;
     }
 
     fn stop_active(&mut self) {
@@ -187,6 +194,7 @@ impl Manager {
             Ok(_) => return self.fail(state, "invalid controller output".into()),
             Err(error) => return self.fail(state, error),
         };
+        self.requested = Some(requested);
         let mut previous = self
             .output
             .expect("active controller has a captured output");
@@ -198,6 +206,16 @@ impl Manager {
         }
         self.output = Some(previous);
         Ok(self.output)
+    }
+
+    pub fn requested_command(&self) -> Option<Command> { self.requested }
+
+    /// Re-anchor to the actual transmitted (possibly backend-clamped) goals, or
+    /// the previous successful goal after a failed attempt. Never slew from an unsent goal.
+    pub fn anchor_output(&mut self, targets: [f64; NUM_JOINTS]) {
+        if let Some(output) = self.output.as_mut() {
+            for (j, position) in output.joints.iter_mut().zip(targets) { j.position_rad = position; }
+        }
     }
 
     fn fail(&mut self, state: &State, error: String) -> Result<Option<Command>, String> {
