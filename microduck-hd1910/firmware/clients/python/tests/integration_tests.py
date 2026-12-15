@@ -802,6 +802,32 @@ device = "default"
                 assert any(abs(row["goal_raw"] - 2019) <= 2 for event in home_writes
                            for row in event["writes"] if row["id"] == 32), home_writes
 
+            # A rejected replacement must leave the existing external controller and gains intact.
+            with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as lease:
+                assert client.set_mode("external", max_step_rad=0.1)["accepted"]
+                snap = client.read_state()
+                target = list(snap.positions_rad)
+                target[7] = 0.30
+                for _ in range(25):
+                    lease.write(target, kp=8, kd=3, torque_limit=800)
+                    time.sleep(0.02)
+                assert abs(client.read_state().positions_rad[7] - 0.30) < 0.03
+                ctl({"op": "fault", "kind": "missing", "id": 32, "opcode": 130, "address": 48, "count": 1})
+                start = time.monotonic_ns()
+                rejected = client.set_mode("external", max_step_rad=0.1)
+                assert not rejected["accepted"], rejected
+                time.sleep(0.12)
+                end = time.monotonic_ns()
+                assert client.layout()["mode"] == "external"
+                assert (lambda s: (s["p"], s["d"], s["limit"]) == (8, 3, 800))(next(s for s in ctl({"op": "status"})["servos"] if s["id"] == 32))
+                events = [json.loads(line) for line in wire_log.read_text().splitlines()]
+                writes = [e for e in events if start <= e.get("monotonic_ns", 0) <= end and e.get("instruction") == "SYNC_WRITE"]
+                goals = [r["goal_raw"] for e in writes if e.get("address") == 42 for r in e["writes"] if r["id"] == 32]
+                assert goals and all(abs(g - 1823) <= 2 for g in goals), goals
+                gain_rows = [r for e in writes if e.get("address") == 48 for r in e["writes"] if r["id"] == 32]
+                assert all(r["data"] == [32, 3, 8, 3] for r in gain_rows), gain_rows
+                assert client.set_mode("builtin-policy")["accepted"]
+
             # A short-age disjoint lease must not shorten another owner's command lifetime.
             with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as a, \
                  client.claim(1 << 8, ttl_ticks=40, max_age_ticks=1) as b:

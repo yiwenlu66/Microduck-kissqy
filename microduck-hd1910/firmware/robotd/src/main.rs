@@ -11734,7 +11734,7 @@ mod controller_wiring_tests {
     use super::*;
     use duck_control::controller::{Command as CtrlCommand, Controller as CtrlTrait, Gains, Mode as CtrlMode, State as CtrlState};
 
-    struct SharedIo(Arc<std::sync::Mutex<FakeIo>>);
+    struct SharedIo(Arc<std::sync::Mutex<FakeIo>>, Arc<AtomicBool>);
 
     impl RobotIo for SharedIo {
         fn read(&mut self) -> duck_control::io::Result<duck_control::Sensors> {
@@ -11747,6 +11747,7 @@ mod controller_wiring_tests {
             self.0.lock().unwrap().set_gain(kp)
         }
         fn read_joint_gains(&mut self) -> duck_control::io::Result<[Gains; NUM_JOINTS]> {
+            if self.1.swap(false, Ordering::SeqCst) { return Err(duck_control::io::IoError::Simulated); }
             self.0.lock().unwrap().read_joint_gains()
         }
         fn set_joint_gains(&mut self, gains: &[Gains; NUM_JOINTS]) -> duck_control::io::Result<()> {
@@ -11787,6 +11788,39 @@ mod controller_wiring_tests {
     }
 
     #[tokio::test]
+    async fn rejected_replacement_preserves_external_controller_and_gains() {
+        let mut params = Params::default();
+        params.policy.enabled = false;
+        params.audio.enabled = false;
+        let state = Arc::new(RobotState::new(&params, Path::new("/test/robotd.toml"), false, false));
+        let intents = Arc::new(Intents::new());
+        let io = Arc::new(std::sync::Mutex::new(FakeIo::at(DEFAULT_POSITION)));
+        let fail = Arc::new(AtomicBool::new(false));
+        let handle = tokio::spawn(control_loop(SharedIo(Arc::clone(&io), Arc::clone(&fail)), Arc::clone(&state), Arc::clone(&intents), params, PathBuf::from("/nonexistent/robotd.toml"), Duration::from_millis(5), Arc::new(|| {})));
+        intents.request_init();
+        let deadline = Instant::now() + HOME_RAMP + Duration::from_secs(2);
+        while !state.homed.load(Ordering::Relaxed) && Instant::now() < deadline { tokio::time::sleep(Duration::from_millis(10)).await; }
+        assert!(state.homed.load(Ordering::Relaxed));
+        state.controller_plane.set_mode(controller_host::ModeRequest::Custom {
+            mode: CtrlMode::External, controller: Box::new(FixedJointTarget { target: 0.6, mouth_target: 0.0, kp: 8 }),
+            owned_mask: controller_host::ALL_JOINTS_MASK, max_step_rad: Some(0.1),
+        }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!((io.lock().unwrap().last_written.unwrap().positions[0] - 0.6).abs() < 1e-6);
+        fail.store(true, Ordering::SeqCst);
+        let rejected = state.controller_plane.set_mode(controller_host::ModeRequest::External { max_step_rad: Some(0.1), sync_mode: None }).await;
+        assert!(rejected.is_err());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(state.controller_plane.status().mode, CtrlMode::External);
+        let guard = io.lock().unwrap();
+        assert!((guard.last_written.unwrap().positions[0] - 0.6).abs() < 1e-6);
+        assert_eq!(guard.last_joint_gains.unwrap()[0].kp, 8);
+        drop(guard);
+        state.shutdown.store(true, Ordering::Relaxed);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn custom_controller_handoff_overlay_guard_stop_relax_and_gain_restore() {
         let mut params = Params::default();
         params.policy.enabled = false;
@@ -11800,7 +11834,7 @@ mod controller_wiring_tests {
         let intents = Arc::new(Intents::new());
         let io = Arc::new(std::sync::Mutex::new(FakeIo::at(DEFAULT_POSITION)));
         let handle = tokio::spawn(control_loop(
-            SharedIo(Arc::clone(&io)),
+            SharedIo(Arc::clone(&io), Arc::new(AtomicBool::new(false))),
             Arc::clone(&state),
             Arc::clone(&intents),
             params,
@@ -11933,7 +11967,7 @@ mod controller_wiring_tests {
         let intents = Arc::new(Intents::new());
         let io = Arc::new(std::sync::Mutex::new(FakeIo::at(DEFAULT_POSITION)));
         let handle = tokio::spawn(control_loop(
-            SharedIo(Arc::clone(&io)),
+            SharedIo(Arc::clone(&io), Arc::new(AtomicBool::new(false))),
             Arc::clone(&state),
             Arc::clone(&intents),
             params,
@@ -12001,7 +12035,7 @@ mod controller_wiring_tests {
         let intents = Arc::new(Intents::new());
         let io = Arc::new(std::sync::Mutex::new(FakeIo::at(DEFAULT_POSITION)));
         let handle = tokio::spawn(control_loop(
-            SharedIo(Arc::clone(&io)),
+            SharedIo(Arc::clone(&io), Arc::new(AtomicBool::new(false))),
             Arc::clone(&state),
             Arc::clone(&intents),
             params,

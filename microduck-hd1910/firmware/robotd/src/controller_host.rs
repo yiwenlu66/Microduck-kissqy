@@ -1537,8 +1537,11 @@ impl ControllerHost {
             }
             ModeRequest::Hold => {
                 let state = self.prepare_custom_handoff(safety, sensors, gates)?;
+                let mut replacement = Manager::new(safety.custom_max_step_rad()).map_err(|e| e.to_owned())?;
+                replacement.hold(&state).map_err(|e| e.to_owned())?;
+                self.manager.limp();
+                self.manager = replacement;
                 self.external_bus.lock().unwrap().invalidate_all();
-                self.manager.hold(&state).map_err(|e| e.to_owned())?;
                 safety.reset_custom_slew(Some(state.sensors.positions));
                 self.custom_active = true;
                 self.gains_dirty = true;
@@ -1559,28 +1562,21 @@ impl ControllerHost {
                 max_step_rad,
                 sync_mode,
             } => {
-                if let Some(limit) = max_step_rad {
-                    if !limit.is_finite() || limit <= 0.0 {
-                        return Err("max_step_rad must be positive and finite".into());
-                    }
-                    let tightened = limit.min(safety.custom_max_step_rad());
-                    self.manager = Manager::new(tightened).map_err(|e| e.to_owned())?;
-                } else {
-                    self.manager =
-                        Manager::new(safety.custom_max_step_rad()).map_err(|e| e.to_owned())?;
+                let limit = max_step_rad.unwrap_or_else(|| safety.custom_max_step_rad());
+                if !limit.is_finite() || limit <= 0.0 {
+                    return Err("max_step_rad must be positive and finite".into());
                 }
+                let state = self.prepare_custom_handoff(safety, sensors, gates)?;
+                let mut replacement = Manager::new(limit.min(safety.custom_max_step_rad())).map_err(|e| e.to_owned())?;
+                let ctrl = Box::new(ExternalShmController { bus: Arc::clone(&self.external_bus) });
+                replacement.select(Mode::External, ctrl, &state)?;
+                self.manager.limp();
+                self.manager = replacement;
                 if let Some(sync) = sync_mode {
                     let mut bus = self.external_bus.lock().unwrap();
                     bus.default_sync_mode = sync;
-                    for lease in &mut bus.leases {
-                        lease.sync_mode = sync;
-                    }
+                    for lease in &mut bus.leases { lease.sync_mode = sync; }
                 }
-                let state = self.prepare_custom_handoff(safety, sensors, gates)?;
-                let ctrl = Box::new(ExternalShmController {
-                    bus: Arc::clone(&self.external_bus),
-                });
-                self.manager.select(Mode::External, ctrl, &state)?;
                 safety.reset_custom_slew(Some(state.sensors.positions));
                 self.custom_active = true;
                 self.gains_dirty = true;
@@ -1606,21 +1602,18 @@ impl ControllerHost {
                 if !matches!(mode, Mode::Plugin | Mode::External) {
                     return Err("custom controller requires Plugin or External mode".into());
                 }
-                if let Some(limit) = max_step_rad {
-                    if !limit.is_finite() || limit <= 0.0 {
-                        return Err("max_step_rad must be positive and finite".into());
-                    }
-                    let tightened = limit.min(safety.custom_max_step_rad());
-                    self.manager = Manager::new(tightened).map_err(|e| e.to_owned())?;
-                } else {
-                    self.manager =
-                        Manager::new(safety.custom_max_step_rad()).map_err(|e| e.to_owned())?;
+                let limit = max_step_rad.unwrap_or_else(|| safety.custom_max_step_rad());
+                if !limit.is_finite() || limit <= 0.0 {
+                    return Err("max_step_rad must be positive and finite".into());
                 }
                 let state = self.prepare_custom_handoff(safety, sensors, gates)?;
+                let mut replacement = Manager::new(limit.min(safety.custom_max_step_rad())).map_err(|e| e.to_owned())?;
+                replacement.select(mode, controller, &state)?;
+                self.manager.limp();
+                self.manager = replacement;
                 if mode == Mode::Plugin {
                     self.external_bus.lock().unwrap().invalidate_all();
                 }
-                self.manager.select(mode, controller, &state)?;
                 safety.reset_custom_slew(Some(state.sensors.positions));
                 self.custom_active = true;
                 self.gains_dirty = true;
