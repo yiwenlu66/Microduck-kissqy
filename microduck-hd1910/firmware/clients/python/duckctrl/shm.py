@@ -64,6 +64,11 @@ JOINT_NAMES = (
 )
 
 MAX_SEQLOCK_RETRIES = 16
+DEFAULT_SEQLOCK_BUDGET_MS = 2.0
+
+
+class ShmBusy(RuntimeError):
+    """Raised when the SHM seqlock writer remained busy past the read time budget."""
 
 
 def _load_seqlock() -> ctypes.CDLL:
@@ -76,6 +81,14 @@ def _load_seqlock() -> ctypes.CDLL:
         lib.duck_seq_read.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
                                      ctypes.c_uint, ctypes.POINTER(ctypes.c_uint64)]
         lib.duck_seq_read.restype = ctypes.c_int
+        lib.duck_seq_read_timed.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_uint64),
+        ]
+        lib.duck_seq_read_timed.restype = ctypes.c_int
         lib.duck_seq_write.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
                                       ctypes.c_uint64]
         lib.duck_seq_write.restype = None
@@ -324,7 +337,16 @@ class StateSnapshot:
 class StateReader:
     """Read-only mmap view of robotd's shared-memory state region."""
 
-    def __init__(self, path: str, expected_instance_id: int | None = None) -> None:
+    def __init__(
+        self,
+        path: str,
+        expected_instance_id: int | None = None,
+        *,
+        busy_budget_ms: float = DEFAULT_SEQLOCK_BUDGET_MS,
+    ) -> None:
+        if busy_budget_ms < 0:
+            raise ValueError(f"busy_budget_ms must be >= 0, got {busy_budget_ms}")
+        self.busy_budget_ms = float(busy_budget_ms)
         self._fd: int | None = os.open(path, os.O_RDONLY)
         self._base_addr: int | None = None
         addr = _LIBC.mmap(
@@ -367,18 +389,31 @@ class StateReader:
         self.period_ns = int(header.period_ns)
         self.feature_flags = int(header.feature_flags)
 
-    def read(self) -> StateSnapshot | None:
-        """Bounded-retry atomic seqlock read. Returns None if no frame published yet."""
+    def read(self, *, budget_ms: float | None = None) -> StateSnapshot | None:
+        """Time-budgeted atomic seqlock read (spin then sched_yield).
+
+        Returns None if no frame has been published yet. Raises ShmBusy if the
+        writer stays in progress past `budget_ms` (defaults to `self.busy_budget_ms`).
+        """
         if self._base_addr is None:
             raise RuntimeError("StateReader is closed")
+        budget = self.busy_budget_ms if budget_ms is None else float(budget_ms)
+        if budget < 0:
+            raise ValueError(f"budget_ms must be >= 0, got {budget}")
+        budget_ns = int(budget * 1_000_000)
         p = StatePayload()
         accepted_seq = ctypes.c_uint64()
-        result = _SEQLOCK.duck_seq_read(self._seq_addr, ctypes.byref(p), self._payload_size,
-                                       MAX_SEQLOCK_RETRIES, ctypes.byref(accepted_seq))
+        result = _SEQLOCK.duck_seq_read_timed(
+            self._seq_addr,
+            ctypes.byref(p),
+            self._payload_size,
+            budget_ns,
+            ctypes.byref(accepted_seq),
+        )
         if result == 0:
             return None
         if result < 0:
-            raise TimeoutError("state SHM seqlock retry budget exhausted")
+            raise ShmBusy(f"state SHM seqlock writer busy past {budget:.2f} ms budget")
         s1 = accepted_seq.value
         return StateSnapshot(
             seq=s1,

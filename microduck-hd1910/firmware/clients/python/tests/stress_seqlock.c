@@ -14,6 +14,7 @@ size_t duck_state_payload_size(void);
 size_t duck_cmd_payload_size(void);
 
 int duck_seq_read(const uint64_t *, void *, size_t, unsigned, uint64_t *);
+int duck_seq_read_timed(const uint64_t *, void *, size_t, uint64_t, uint64_t *);
 void duck_seq_write(uint64_t *, const void *, size_t, uint64_t);
 struct shared { uint64_t seq; unsigned char payload[sizeof(struct duck_state_payload)]; unsigned ready, done; };
 static void pattern(unsigned char *p, size_t size, uint64_t n) {
@@ -27,8 +28,10 @@ static void run(size_t size, unsigned frames) {
     if (s == MAP_FAILED) { perror("mmap"); exit(1); }
     unsigned char tmp[sizeof(struct duck_state_payload)], expected[sizeof(struct duck_state_payload)]; uint64_t seq;
     if (duck_seq_read(&s->seq, tmp, size, 16, &seq) != 0) exit(2);
+    if (duck_seq_read_timed(&s->seq, tmp, size, 2000000ULL, &seq) != 0) exit(2);
     __atomic_store_n(&s->seq, 1, __ATOMIC_RELEASE);
     if (duck_seq_read(&s->seq, tmp, size, 16, &seq) != -1) exit(3);
+    if (duck_seq_read_timed(&s->seq, tmp, size, 200000ULL, &seq) != -1) exit(3);
     __atomic_store_n(&s->seq, 0, __ATOMIC_RELEASE);
     for (int r = 0; r < 3; ++r) {
         pid_t pid = fork();
@@ -37,7 +40,9 @@ static void run(size_t size, unsigned frames) {
             unsigned long count = 0, retries = 0;
             __atomic_add_fetch(&s->ready, 1, __ATOMIC_RELEASE);
             while (!__atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) {
-                int ret = duck_seq_read(&s->seq, tmp, size, 16, &seq);
+                int ret = (r == 0)
+                    ? duck_seq_read_timed(&s->seq, tmp, size, 2000000ULL, &seq)
+                    : duck_seq_read(&s->seq, tmp, size, 16, &seq);
                 if (ret < 0) { ++retries; continue; }
                 if (!ret) continue;
                 uint64_t n; memcpy(&n, tmp, 8);

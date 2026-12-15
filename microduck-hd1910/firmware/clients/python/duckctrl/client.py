@@ -8,7 +8,14 @@ import socket
 import time
 from typing import Any, Sequence
 
-from .shm import ALL_JOINTS_MASK, CmdWriter, StateReader, StateSnapshot
+from .shm import (
+    ALL_JOINTS_MASK,
+    DEFAULT_SEQLOCK_BUDGET_MS,
+    CmdWriter,
+    ShmBusy,
+    StateReader,
+    StateSnapshot,
+)
 
 
 class RpcError(RuntimeError):
@@ -164,27 +171,34 @@ class Client:
         self._layout = res
         return res
 
-    def open_state(self) -> StateReader:
+    def open_state(self, *, busy_budget_ms: float = DEFAULT_SEQLOCK_BUDGET_MS) -> StateReader:
         layout = self.layout()
         if self._state_reader is not None:
             if self._state_reader.instance_id == int(layout["instance_id"]):
+                self._state_reader.busy_budget_ms = float(busy_budget_ms)
                 return self._state_reader
             self._state_reader.close()
         self._state_reader = StateReader(
-            layout["state_path"], expected_instance_id=int(layout["instance_id"])
+            layout["state_path"],
+            expected_instance_id=int(layout["instance_id"]),
+            busy_budget_ms=busy_budget_ms,
         )
         return self._state_reader
 
-    def read_state(self) -> StateSnapshot | None:
+    def read_state(self, *, budget_ms: float | None = None) -> StateSnapshot | None:
         if self._state_reader is None:
             self.open_state()
         assert self._state_reader is not None
-        return self._state_reader.read()
+        return self._state_reader.read(budget_ms=budget_ms)
 
     def wait_next_tick(self, last_tick: int, timeout_s: float = 0.2) -> StateSnapshot:
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
-            snap = self.read_state()
+            try:
+                snap = self.read_state()
+            except ShmBusy:
+                time.sleep(0.0005)
+                continue
             if snap is not None and snap.tick > last_tick:
                 return snap
             time.sleep(0.0005)

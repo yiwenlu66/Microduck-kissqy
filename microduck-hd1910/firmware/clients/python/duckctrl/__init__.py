@@ -4,6 +4,7 @@ from .client import Client, Lease
 from .shm import (
     ALL_JOINTS_MASK,
     CMD_REGION_SIZE,
+    DEFAULT_SEQLOCK_BUDGET_MS,
     FEATURE_LOCKSTEP,
     FEATURE_MEASURES_LOAD,
     FEATURE_MEASURES_VELOCITY,
@@ -22,6 +23,7 @@ from .shm import (
     STATE_FLAG_TORQUE_UNKNOWN,
     STATE_REGION_SIZE,
     Gains,
+    ShmBusy,
     StateSnapshot,
 )
 
@@ -29,6 +31,7 @@ __all__ = [
     "ALL_JOINTS_MASK",
     "CMD_REGION_SIZE",
     "Client",
+    "DEFAULT_SEQLOCK_BUDGET_MS",
     "FEATURE_LOCKSTEP",
     "FEATURE_MEASURES_LOAD",
     "FEATURE_MEASURES_VELOCITY",
@@ -48,5 +51,6 @@ __all__ = [
     "STATE_FLAG_TORQUE_ON",
     "STATE_FLAG_TORQUE_UNKNOWN",
     "STATE_REGION_SIZE",
+    "ShmBusy",
     "StateSnapshot",
 ]

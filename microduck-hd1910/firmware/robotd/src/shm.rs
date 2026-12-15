@@ -257,18 +257,50 @@ impl StateShm {
 
     /// Publish one state snapshot using the seqlock protocol.
     ///
+    /// Builds the complete payload in a local staging buffer before opening the odd
+    /// seqlock window so only odd-store, `memcpy`, and even-store execute while the slot
+    /// is marked busy.
+    ///
     /// # Safety / concurrency
     /// Must only be called from the single control-loop producer thread.
     pub fn publish(&self, payload: &StatePayload) {
+        let staged = *payload;
+        let len = size_of::<StatePayload>();
         unsafe {
             let seq = &*ptr::addr_of!((*self.ptr).slot.seq);
+            let dst = ptr::addr_of_mut!((*self.ptr).slot.payload).cast::<libc::c_void>();
+            let src = (&staged as *const StatePayload).cast::<libc::c_void>();
             let cur = seq.load(Ordering::Relaxed);
             // Odd = write in progress.
             seq.store(cur.wrapping_add(1), Ordering::Release);
             fence(Ordering::Release);
-            ptr::write_volatile(ptr::addr_of_mut!((*self.ptr).slot.payload), *payload);
+            libc::memcpy(dst, src, len);
             fence(Ordering::Release);
             // Even = stable.
+            seq.store(cur.wrapping_add(2), Ordering::Release);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_with_window_delay(
+        &self,
+        payload: &StatePayload,
+        delay: std::time::Duration,
+    ) {
+        let staged = *payload;
+        let len = size_of::<StatePayload>();
+        let half = len / 2;
+        unsafe {
+            let seq = &*ptr::addr_of!((*self.ptr).slot.seq);
+            let dst = ptr::addr_of_mut!((*self.ptr).slot.payload).cast::<u8>();
+            let src = (&staged as *const StatePayload).cast::<u8>();
+            let cur = seq.load(Ordering::Relaxed);
+            seq.store(cur.wrapping_add(1), Ordering::Release);
+            fence(Ordering::Release);
+            libc::memcpy(dst.cast(), src.cast(), half);
+            std::thread::sleep(delay);
+            libc::memcpy(dst.add(half).cast(), src.add(half).cast(), len - half);
+            fence(Ordering::Release);
             seq.store(cur.wrapping_add(2), Ordering::Release);
         }
     }
@@ -426,11 +458,16 @@ impl CmdShm {
                     continue;
                 }
                 fence(Ordering::Acquire);
-                let payload = ptr::read_volatile(ptr::addr_of!((*self.ptr).slot.payload));
+                let mut payload = std::mem::MaybeUninit::<CmdPayload>::uninit();
+                libc::memcpy(
+                    payload.as_mut_ptr().cast::<libc::c_void>(),
+                    ptr::addr_of!((*self.ptr).slot.payload).cast::<libc::c_void>(),
+                    size_of::<CmdPayload>(),
+                );
                 fence(Ordering::Acquire);
                 let s2 = seq.load(Ordering::Acquire);
                 if s1 == s2 {
-                    return Ok(Some(payload));
+                    return Ok(Some(payload.assume_init()));
                 }
             }
         }
@@ -770,5 +807,124 @@ mod tests {
             }
         }
         assert!(!path.exists(), "state shm file removed on drop");
+    }
+
+    #[test]
+    fn delayed_publish_window_never_exposes_a_torn_state_payload() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering as AO},
+        };
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state-delay.shm");
+        let shm = Arc::new(StateShm::create(path.clone(), 77, 20_000_000, 0).unwrap());
+        let done = Arc::new(AtomicBool::new(false));
+        let done_reader = Arc::clone(&done);
+        let reader_path = path.clone();
+
+        let reader = std::thread::spawn(move || {
+            let f = File::open(&reader_path).unwrap();
+            let mapped = unsafe {
+                libc::mmap(
+                    ptr::null_mut(),
+                    size_of::<StateRegion>(),
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    f.as_raw_fd(),
+                    0,
+                )
+            };
+            assert_ne!(mapped, libc::MAP_FAILED);
+            let reg = mapped.cast::<StateRegion>();
+            let mut ok_reads = 0usize;
+            let mut busy_hits = 0usize;
+            while !done_reader.load(AO::Acquire) {
+                let start = Instant::now();
+                let mut spins = 0u32;
+                let mut got = None;
+                loop {
+                    let s1 = unsafe { (*ptr::addr_of!((*reg).slot.seq)).load(Ordering::Acquire) };
+                    if s1 == 0 {
+                        break;
+                    }
+                    if s1 & 1 == 0 {
+                        fence(Ordering::Acquire);
+                        let mut p = std::mem::MaybeUninit::<StatePayload>::uninit();
+                        unsafe {
+                            libc::memcpy(
+                                p.as_mut_ptr().cast(),
+                                ptr::addr_of!((*reg).slot.payload).cast(),
+                                size_of::<StatePayload>(),
+                            );
+                        }
+                        fence(Ordering::Acquire);
+                        let s2 =
+                            unsafe { (*ptr::addr_of!((*reg).slot.seq)).load(Ordering::Acquire) };
+                        if s1 == s2 {
+                            got = Some(unsafe { p.assume_init() });
+                            break;
+                        }
+                    }
+                    if spins < 32 {
+                        std::hint::spin_loop();
+                        spins += 1;
+                    } else {
+                        std::thread::yield_now();
+                    }
+                    if start.elapsed() >= Duration::from_millis(2) {
+                        busy_hits += 1;
+                        break;
+                    }
+                }
+                if let Some(p) = got {
+                    let n = p.tick;
+                    assert_eq!(p.generation, n);
+                    assert_eq!(p.t_read_ns, n);
+                    assert_eq!(p.t_publish_ns, n);
+                    assert!(p.positions_rad.iter().all(|&v| v == n as f64));
+                    assert!(p.command.transmitted_targets_rad.iter().all(|&v| v == n as f64));
+                    assert_eq!(p.command.applied_tick, n);
+                    ok_reads += 1;
+                }
+            }
+            unsafe {
+                libc::munmap(mapped, size_of::<StateRegion>());
+            }
+            (ok_reads, busy_hits)
+        });
+
+        for n in 1..=20u64 {
+            let mut sensors = Sensors::default();
+            sensors.positions.fill(n as f64);
+            let payload = StateShm::build_payload(
+                n,
+                n,
+                n,
+                n,
+                0,
+                2,
+                0,
+                &sensors,
+                CommandOutcome {
+                    transmitted_targets_rad: [n as f64; NUM_JOINTS],
+                    applied_tick: n,
+                    ..Default::default()
+                },
+                None,
+            );
+            let delay = if n % 5 == 0 {
+                Duration::from_millis(4)
+            } else {
+                Duration::from_micros(600)
+            };
+            shm.publish_with_window_delay(&payload, delay);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        done.store(true, AO::Release);
+        let (ok_reads, busy_hits) = reader.join().unwrap();
+        assert!(ok_reads > 0, "expected successful reads");
+        assert!(busy_hits > 0, "expected busy timeout on 4 ms sleep window");
     }
 }

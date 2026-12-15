@@ -12,7 +12,7 @@ import argparse
 import math
 import time
 
-from duckctrl import ALL_JOINTS_MASK, Client, JOINT_NAMES
+from duckctrl import ALL_JOINTS_MASK, Client, JOINT_NAMES, ShmBusy
 
 
 def main() -> None:
@@ -41,12 +41,22 @@ def main() -> None:
                 raise SystemExit(f"robot.init refused: {res}")
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
-                snap = client.read_state()
+                try:
+                    snap = client.read_state()
+                except ShmBusy:
+                    time.sleep(0.005)
+                    continue
                 if snap is not None and snap.ready:
                     break
                 time.sleep(0.05)
 
-        snap = client.read_state()
+        snap = None
+        for _ in range(10):
+            try:
+                snap = client.read_state()
+                break
+            except ShmBusy:
+                time.sleep(0.005)
         if snap is None or not snap.ready:
             raise SystemExit("robot is not ready (run robot.init / robot.enable first, or pass --init)")
 
@@ -73,7 +83,10 @@ def main() -> None:
                     elapsed = now - t0
                     if elapsed >= args.duration:
                         break
-                    snap = client.wait_next_tick(last_tick, timeout_s=0.2)
+                    try:
+                        snap = client.wait_next_tick(last_tick, timeout_s=0.2)
+                    except ShmBusy:
+                        continue
                     last_tick = snap.tick
                     cmd = list(base_pos)
                     cmd[args.joint] += args.amp * math.sin(2.0 * math.pi * args.freq * elapsed)
