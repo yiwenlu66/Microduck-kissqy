@@ -903,7 +903,7 @@ device = "default"
             ctl({"op": "fault", "kind": "missing", "id": 32, "opcode": 130, "address": 40, "count": 1})
             rejected = client.set_mode("limp")
             assert not rejected["accepted"] and "failed to disable torque" in rejected["reason"], rejected
-            assert rejected["mode"] != "limp", rejected
+            assert rejected["mode"] == "unknown", rejected
             time.sleep(2.1)
             uncertain = client.read_state()
             assert not uncertain.ready and not uncertain.torque_on

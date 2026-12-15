@@ -1246,6 +1246,9 @@ impl ControllerHost {
                         gates.torque_on = safety.confirmed_torque() == Some(true);
                         gates.torque_unknown = !outcome.torque_cut;
                     }
+                    // The RPC failure path reads this status to form its reply.
+                    // Publish the result before waking that RPC task.
+                    self.publish(plane, gates);
                     let _ = reply.send(result);
                 }
                 ControlRequest::Claim { params, reply } => {
