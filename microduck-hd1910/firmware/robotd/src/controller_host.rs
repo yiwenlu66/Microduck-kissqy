@@ -1077,7 +1077,7 @@ impl ControllerHost {
         }
 
         if !self.custom_active {
-            if force_limp || !gates.ready || gates.powered_off {
+            if safety.confirmed_torque() == Some(false) {
                 self.needs_gain_restore = false;
                 self.gains_dirty = false;
                 self.confirmed_gains = None;
@@ -1085,19 +1085,11 @@ impl ControllerHost {
             return false;
         }
 
-        // Torque cut / limp / reboot / poweroff: immediately drop custom authority.
+        // Homing is not torque-off. Preserve/fulfil gain restoration unless
+        // the backend has actually confirmed a torque cut.
         if force_limp || !gates.ready || gates.powered_off {
-            tracing::warn!("preempting custom controller to limp");
-            self.manager.limp();
-            self.external_bus.lock().unwrap().invalidate_all();
-            plane.bump_generation();
-            self.custom_active = false;
-            self.static_owned_mask = 0;
-            self.confirmed_gains = None;
-            self.last_command = None;
-            self.gains_dirty = false;
-            self.needs_gain_restore = false;
-            safety.reset_custom_slew(None);
+            tracing::warn!(torque = ?safety.confirmed_torque(), "preempting custom controller");
+            self.exit_to_builtin(safety, plane);
             return true;
         }
 
@@ -1109,7 +1101,7 @@ impl ControllerHost {
                 in_limp_fall = gates.in_limp_fall,
                 "preempting custom controller to built-in"
             );
-            self.exit_to_builtin(safety, gates.ready && !gates.powered_off, plane);
+            self.exit_to_builtin(safety, plane);
             return true;
         }
 
@@ -1138,7 +1130,7 @@ impl ControllerHost {
                 self.static_owned_mask = ALL_JOINTS_MASK;
                 self.last_command = Command::measured(&state);
             } else {
-                self.exit_to_builtin(safety, gates.ready && !gates.powered_off, plane);
+                self.exit_to_builtin(safety, plane);
                 return true;
             }
         }
@@ -1149,7 +1141,6 @@ impl ControllerHost {
     fn exit_to_builtin<T: RobotIo>(
         &mut self,
         safety: &mut Safety<T>,
-        torque_on: bool,
         plane: &ControlPlane,
     ) {
         self.manager.limp();
@@ -1160,7 +1151,7 @@ impl ControllerHost {
         self.last_command = None;
         self.confirmed_gains = None;
         safety.reset_custom_slew(None);
-        if self.gains_dirty && torque_on {
+        if self.gains_dirty && safety.confirmed_torque() == Some(true) {
             match safety.restore_joint_gains() {
                 Ok(()) => {
                     self.gains_dirty = false;
@@ -1175,21 +1166,27 @@ impl ControllerHost {
                     self.needs_gain_restore = true;
                 }
             }
-        } else {
+        } else if safety.confirmed_torque() == Some(false) {
             self.gains_dirty = false;
             self.needs_gain_restore = false;
+        } else {
+            self.needs_gain_restore = self.gains_dirty;
         }
     }
 
     /// Retry pending gain restoration before normal goals resume.
-    pub fn service_gain_restore<T: RobotIo>(&mut self, safety: &mut Safety<T>, torque_on: bool) {
+    pub fn service_gain_restore<T: RobotIo>(&mut self, safety: &mut Safety<T>) {
         if !self.needs_gain_restore {
             return;
         }
-        if !torque_on {
-            self.needs_gain_restore = false;
-            self.gains_dirty = false;
-            return;
+        match safety.confirmed_torque() {
+            Some(false) => {
+                self.needs_gain_restore = false;
+                self.gains_dirty = false;
+                return;
+            }
+            None => return,
+            Some(true) => {}
         }
         match safety.restore_joint_gains() {
             Ok(()) => {
@@ -1500,7 +1497,7 @@ impl ControllerHost {
                 })
             }
             ModeRequest::BuiltinPolicy => {
-                self.exit_to_builtin(safety, gates.ready && !gates.powered_off, plane);
+                self.exit_to_builtin(safety, plane);
                 if self.needs_gain_restore {
                     return Err(self
                         .last_error

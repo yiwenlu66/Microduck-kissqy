@@ -3752,7 +3752,7 @@ async fn control_loop<T: RobotIo>(
             force_builtin,
             &state.controller_plane,
         );
-        if preempted {
+        if preempted && !matches!(power_request, Some(intents::PowerRequest::Init | intents::PowerRequest::Home)) {
             hold = coast.known_positions(hold);
         }
         let drain = controller_host.drain_requests(
@@ -3791,10 +3791,7 @@ async fn control_loop<T: RobotIo>(
             window_start = Instant::now();
             window_ticks = 0;
         }
-        controller_host.service_gain_restore(
-            &mut safety,
-            bringup == Bringup::Ready && !powered_off,
-        );
+        controller_host.service_gain_restore(&mut safety);
         let custom_mode = controller_host.is_custom();
 
         // Publish state to shared memory after reading sensors and draining mode/lease

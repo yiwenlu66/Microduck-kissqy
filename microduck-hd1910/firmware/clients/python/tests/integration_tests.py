@@ -202,6 +202,25 @@ def run_fake_suite(robotd_bin: Path) -> None:
             assert protected.read_bytes() == b"do not truncate"
             assert not c1.recorder_start("/dev/null")["accepted"]
 
+            # Re-HOME while custom gains are active must restore the normal profile.
+            with c1.claim(ALL_JOINTS_MASK, ttl_ticks=200, max_age_ticks=20) as lease:
+                assert c1.set_mode("external")["accepted"]
+                snap = c1.read_state()
+                lease.write(list(snap.positions_rad), kp=8, kd=3, torque_limit=800)
+                time.sleep(0.15)
+                assert c1.read_state().confirmed_kp[0] == 8
+                assert c1.init()["accepted"]
+                time.sleep(0.15)
+                assert not c1.read_state().ready
+                deadline = time.monotonic() + 4
+                while time.monotonic() < deadline and not c1.read_state().ready:
+                    time.sleep(0.05)
+                assert c1.read_state().ready
+                assert c1.set_mode("hold")["accepted"]
+                snap = c1.read_state()
+                assert (snap.confirmed_kp[0], snap.confirmed_kd[0], snap.confirmed_torque_limit[0]) == (5, 0, 1000)
+                assert c1.set_mode("builtin-policy")["accepted"]
+
             # A second lease's short age must not invalidate the first lease.
             with c1.claim(mask=1, ttl_ticks=100, max_age_ticks=30) as a, \
                  c2.claim(mask=2, ttl_ticks=30, max_age_ticks=1):
@@ -732,6 +751,54 @@ device = "default"
                     break
                 time.sleep(0.05)
             assert snap and snap.ready
+
+            # Custom P8/D3/800 must be restored during an explicit HOME ramp.
+            with client.claim(ALL_JOINTS_MASK, ttl_ticks=200, max_age_ticks=20) as lease:
+                assert client.set_mode("external")["accepted"]
+                snap = client.read_state()
+                for _ in range(5):
+                    lease.write(list(snap.positions_rad), kp=8, kd=3, torque_limit=800)
+                    time.sleep(0.02)
+                assert all((s["p"], s["d"], s["limit"]) == (8, 3, 800)
+                           for s in ctl({"op": "status"})["servos"])
+                restore_start = time.monotonic_ns()
+                assert client.init()["accepted"]
+                time.sleep(0.15)
+                assert not client.read_state().ready
+                deadline = time.monotonic() + 4
+                while time.monotonic() < deadline and not client.read_state().ready:
+                    time.sleep(0.05)
+                assert client.read_state().ready
+                restored = ctl({"op": "status"})
+                assert all((s["p"], s["d"], s["limit"]) == (5, 0, 1000)
+                           for s in restored["servos"]), restored
+                restore_events = [event for event in map(json.loads, wire_log.read_text().splitlines())
+                                  if event.get("monotonic_ns", 0) >= restore_start
+                                  and event.get("instruction") == "SYNC_WRITE" and event.get("address") == 48]
+                assert any(row["data"] == [232, 3, 5, 0] for e in restore_events for row in e["writes"]), restore_events
+
+            # Policy disable from a custom offset must retain its explicit HOME destination.
+            time.sleep(0.4)
+            enabled = client.enable(True)
+            assert enabled["accepted"], enabled
+            with client.claim(1 << 7, ttl_ticks=150, max_age_ticks=20) as lease:
+                assert client.set_mode("external", max_step_rad=0.1)["accepted"]
+                snap = client.read_state()
+                target = list(snap.positions_rad)
+                target[7] = 0.30
+                for _ in range(25):
+                    lease.write(target, kp=8, kd=3, torque_limit=800)
+                    time.sleep(0.02)
+                assert abs(client.read_state().positions_rad[7] - 0.30) < 0.03
+                home_start = time.monotonic_ns()
+                assert client.enable(False)["accepted"]
+                time.sleep(0.5)
+                assert abs(client.read_state().positions_rad[7]) < 0.03
+                home_writes = [event for event in map(json.loads, wire_log.read_text().splitlines())
+                               if event.get("monotonic_ns", 0) >= home_start
+                               and event.get("instruction") == "SYNC_WRITE" and event.get("address") == 42]
+                assert any(abs(row["goal_raw"] - 2019) <= 2 for event in home_writes
+                           for row in event["writes"] if row["id"] == 32), home_writes
 
             # A short-age disjoint lease must not shorten another owner's command lifetime.
             with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as a, \
