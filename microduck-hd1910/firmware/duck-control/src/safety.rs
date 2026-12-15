@@ -439,6 +439,11 @@ impl<T: RobotIo> Safety<T> {
         Ok(applied)
     }
 
+    /// Confirm the native gain vector before switching controllers.
+    pub fn read_joint_gains(&mut self) -> Result<[crate::controller::Gains; NUM_JOINTS], IoError> {
+        self.io.read_joint_gains()
+    }
+
     /// Apply a custom native gain vector before the position write. An invalid
     /// frame is refused before any gains are changed. The ordinary finite/range
     /// handling and backend per-joint calibration remain authoritative.
@@ -965,6 +970,11 @@ mod tests {
         command.joints[0].position_rad = f64::NAN;
         assert!(s.apply_custom(command, DEFAULT_POSITION, gain()).is_err());
         assert_eq!(s.io().joint_gain_rows_written, NUM_JOINTS + 1);
+        s.restore_joint_gains().unwrap();
+        assert_eq!(
+            s.read_joint_gains().unwrap()[3].kp,
+            crate::deployment::firmware_p()
+        );
     }
 
     #[test]

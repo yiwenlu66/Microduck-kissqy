@@ -43,6 +43,9 @@ impl RobotIo for HardwareIo {
     fn set_gain(&mut self, kp: u16) -> Result<()> {
         self.inner_mut().set_gain(kp)
     }
+    fn read_joint_gains(&mut self) -> Result<[crate::controller::Gains; crate::model::NUM_JOINTS]> {
+        self.inner_mut().read_joint_gains()
+    }
     fn set_joint_gains(
         &mut self,
         gains: &[crate::controller::Gains; crate::model::NUM_JOINTS],

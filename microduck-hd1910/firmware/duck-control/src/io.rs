@@ -152,6 +152,14 @@ pub trait RobotIo {
     /// a running value of 200.
     fn set_gain(&mut self, kp: u16) -> Result<()>;
 
+    /// Read the current native gain vector before a bumpless handoff. Backends
+    /// must not substitute an unconfirmed broadcast write for a readback.
+    fn read_joint_gains(&mut self) -> Result<[crate::controller::Gains; NUM_JOINTS]> {
+        Err(IoError::Bus(
+            "per-joint gains unsupported by this backend".into(),
+        ))
+    }
+
     /// Set native per-joint gains. Unsupported backends fail explicitly; this is
     /// separate from the legacy scalar gain, whose units are backend-specific.
     fn set_joint_gains(&mut self, _gains: &[crate::controller::Gains; NUM_JOINTS]) -> Result<()> {
@@ -383,6 +391,11 @@ impl RobotIo for FakeIo {
         Ok(())
     }
 
+    fn read_joint_gains(&mut self) -> Result<[crate::controller::Gains; NUM_JOINTS]> {
+        self.last_joint_gains
+            .ok_or_else(|| IoError::Bus("fake joint gains not initialized".into()))
+    }
+
     fn set_joint_gains(&mut self, gains: &[crate::controller::Gains; NUM_JOINTS]) -> Result<()> {
         if gains.iter().any(|g| !g.valid()) {
             return Err(IoError::Bus("invalid per-joint gains".into()));
@@ -396,11 +409,24 @@ impl RobotIo for FakeIo {
     }
 
     fn restore_joint_gains(&mut self) -> Result<()> {
-        self.last_joint_gains = None;
-        Ok(())
+        let gain = crate::controller::Gains {
+            kp: crate::deployment::firmware_p(),
+            kd: 0,
+            torque_limit: 1000,
+        };
+        self.set_joint_gains(&[gain; NUM_JOINTS])
     }
 
     fn set_torque(&mut self, on: bool) -> Result<()> {
+        if on && self.last_joint_gains.is_none() {
+            self.last_joint_gains = Some(
+                [crate::controller::Gains {
+                    kp: crate::deployment::firmware_p(),
+                    kd: 0,
+                    torque_limit: 1000,
+                }; NUM_JOINTS],
+            );
+        }
         self.torque = Some(on);
         self.torque_writes += 1;
         Ok(())

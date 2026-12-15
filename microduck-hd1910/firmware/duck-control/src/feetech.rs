@@ -2691,6 +2691,25 @@ impl RobotIo for FeetechIo {
         }
         Ok(())
     }
+    fn read_joint_gains(&mut self) -> Result<[crate::controller::Gains; NUM_JOINTS]> {
+        if !self.command_enabled || self.torque_state_confirmed != Some(true) {
+            return Err(error("custom gains require confirmed enabled torque"));
+        }
+        self.confirmed_custom_gains = [None; NUM_JOINTS];
+        let ids = self.ids();
+        let rows = self.bus.sync_read(48, 4, &ids)?;
+        let mut values = [crate::controller::Gains { kp: 1, kd: 0, torque_limit: 200 }; NUM_JOINTS];
+        for (i, joint) in self.calibration.joints.iter().enumerate() {
+            let bytes = &rows[&joint.id];
+            let gain = crate::controller::Gains {
+                kp: bytes[2], kd: bytes[3], torque_limit: u16::from_le_bytes([bytes[0], bytes[1]]),
+            };
+            if !gain.valid() { return Err(error(format!("ID {}: invalid native gains", joint.id))); }
+            values[i] = gain;
+        }
+        self.confirmed_custom_gains = values.map(Some);
+        Ok(values)
+    }
     fn set_joint_gains(&mut self, gains: &[crate::controller::Gains; NUM_JOINTS]) -> Result<()> {
         if !self.command_enabled || self.torque_state_confirmed != Some(true) {
             return Err(error("custom gains require confirmed enabled torque"));
@@ -5431,6 +5450,28 @@ mod hd1910_transport_tests {
         for id in crate::model::JOINT_IDS {
             assert_eq!(&device.regs.lock().unwrap()[id as usize][48..52], &[0xe8, 0x03, 32, 0]);
         }
+    }
+
+    #[test]
+    fn native_gain_readback_seeds_handoff_without_a_write() {
+        let (bus, device) = emulator(false);
+        let mut io = FeetechIo::from_bus(bus, calibration()).unwrap();
+        assert!(io.read_joint_gains().is_err());
+        for _ in 0..30 { io.read().unwrap(); }
+        io.set_torque(true).unwrap();
+        let gains = io.read_joint_gains().unwrap();
+        for gain in gains {
+            assert_eq!(gain.kp, crate::deployment::firmware_p());
+            assert_eq!(gain.kd, 0);
+            assert_eq!(gain.torque_limit, 1000);
+        }
+        device.writes.lock().unwrap().clear();
+        io.set_joint_gains(&gains).unwrap();
+        assert!(device.writes.lock().unwrap().is_empty());
+        device.regs.lock().unwrap()[22][50] = 0;
+        assert!(io.read_joint_gains().is_err());
+        assert!(io.confirmed_custom_gains.iter().all(Option::is_none));
+        io.set_torque(false).unwrap();
     }
 
     #[test]
