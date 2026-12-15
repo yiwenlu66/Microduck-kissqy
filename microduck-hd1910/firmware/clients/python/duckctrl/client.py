@@ -56,8 +56,8 @@ class Lease:
             target_tick=target_tick,
         )
 
-    def renew(self, ttl_ticks: int) -> dict[str, Any]:
-        res = self._client.renew(self.token, ttl_ticks)
+    def renew(self, ttl_ms: int) -> dict[str, Any]:
+        res = self._client.renew(self.token, ttl_ms)
         if res.get("accepted"):
             self.expires_tick = int(res["expires_tick"])
         return res
@@ -217,21 +217,21 @@ class Client:
     def claim(
         self,
         mask: int = ALL_JOINTS_MASK,
-        ttl_ticks: int = 50,
+        ttl_ms: int = 1000,
         *,
-        max_age_ticks: int | None = None,
-        max_age_ms: int | None = None,
+        command_max_age_ms: int | None = None,
+        timestamp_max_age_ms: int | None = None,
         sync_mode: str | None = None,
         lockstep_deadline_us: int | None = None,
     ) -> Lease:
         if self._layout is None:
             self.layout()
         assert self._layout is not None
-        params: dict[str, Any] = {"mask": int(mask), "ttl_ticks": int(ttl_ticks)}
-        if max_age_ticks is not None:
-            params["max_age_ticks"] = int(max_age_ticks)
-        if max_age_ms is not None:
-            params["max_age_ms"] = int(max_age_ms)
+        params: dict[str, Any] = {"mask": int(mask), "ttl_ms": int(ttl_ms)}
+        if command_max_age_ms is not None:
+            params["command_max_age_ms"] = int(command_max_age_ms)
+        if timestamp_max_age_ms is not None:
+            params["timestamp_max_age_ms"] = int(timestamp_max_age_ms)
         if sync_mode is not None:
             params["sync_mode"] = sync_mode
         if lockstep_deadline_us is not None:
@@ -261,8 +261,8 @@ class Client:
             writer=writer,
         )
 
-    def renew(self, token: str, ttl_ticks: int) -> dict[str, Any]:
-        res, _ = self._rpc("controller.renew", {"token": token, "ttl_ticks": int(ttl_ticks)})
+    def renew(self, token: str, ttl_ms: int) -> dict[str, Any]:
+        res, _ = self._rpc("controller.renew", {"token": token, "ttl_ms": int(ttl_ms)})
         return res
 
     def release(self, token: str) -> dict[str, Any]:

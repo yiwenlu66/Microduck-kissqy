@@ -2746,9 +2746,10 @@ async fn control_loop<T: RobotIo>(
                 }
             }
             Some(intents::PowerRequest::Home) => {
-                if feetech && bringup == Bringup::Ready && !powered_off {
+                if bringup == Bringup::Ready && !powered_off {
                     // Explicit policy-off retains its direct HOME target. It must
-                    // work even when a blind bus already cleared `was_driving`.
+                    // work even when a blind bus already cleared `was_driving`, and on
+                    // every backend: `robot.enable(false)` answers with the home pose.
                     if let Some(controller) = controller.as_mut() {
                         controller.reset_for_home();
                     }
@@ -6563,13 +6564,17 @@ fn dispatch(
                     // falling-edge hold is not enough to execute Start-off HOME.
                     intents.request_init();
                     state.enable_refusal.store(None);
-                } else if state.feetech
-                    && !on
+                } else if !on
                     && was_enabled
                     && bus_startup_refusal(state).is_none()
+                    && (state.feetech || state.controller_plane.status().custom_active)
                 {
                     // The web/CLI explicit stop is direct HOME, including after
                     // inference has already paused. An idle disable must not arm it.
+                    //
+                    // The non-Feetech backends have no direct-HOME path of their own, so a
+                    // custom controller that held the robot used to be frozen in its own
+                    // posture while this same reply promised the home pose.
                     intents.request_home_hold();
                     state.enable_refusal.store(None);
                 }
@@ -12504,9 +12509,9 @@ mod controller_wiring_tests {
             .controller_plane
             .claim(proto::ControllerClaimParams {
                 mask: 0b1,
-                ttl_ticks: 40,
-                max_age_ticks: Some(3),
-                max_age_ms: None,
+                ttl_ms: 800,
+                command_max_age_ms: Some(60),
+                timestamp_max_age_ms: None,
                 sync_mode: Some("latest".into()),
                 lockstep_deadline_us: None,
             })
@@ -12522,9 +12527,9 @@ mod controller_wiring_tests {
             .controller_plane
             .claim(proto::ControllerClaimParams {
                 mask: 0b11,
-                ttl_ticks: 40,
-                max_age_ticks: Some(3),
-                max_age_ms: None,
+                ttl_ms: 800,
+                command_max_age_ms: Some(60),
+                timestamp_max_age_ms: None,
                 sync_mode: None,
                 lockstep_deadline_us: None,
             })
@@ -12618,9 +12623,9 @@ mod controller_wiring_tests {
             .controller_plane
             .claim(proto::ControllerClaimParams {
                 mask: 0b10,
-                ttl_ticks: 40,
-                max_age_ticks: Some(2),
-                max_age_ms: None,
+                ttl_ms: 800,
+                command_max_age_ms: Some(40),
+                timestamp_max_age_ms: None,
                 sync_mode: Some("lockstep".into()),
                 lockstep_deadline_us: Some(2000),
             })
@@ -12687,9 +12692,9 @@ mod controller_wiring_tests {
             .controller_plane
             .claim(proto::ControllerClaimParams {
                 mask: 0b1,
-                ttl_ticks: 400,
-                max_age_ticks: Some(20),
-                max_age_ms: None,
+                ttl_ms: 8000,
+                command_max_age_ms: Some(400),
+                timestamp_max_age_ms: None,
                 sync_mode: Some("lockstep".into()),
                 lockstep_deadline_us: Some(4000),
             })
@@ -13011,9 +13016,9 @@ mod controller_wiring_tests {
             .controller_plane
             .claim(proto::ControllerClaimParams {
                 mask: 1 << 7,
-                ttl_ticks: 2000,
-                max_age_ticks: Some(20),
-                max_age_ms: None,
+                ttl_ms: 8000,
+                command_max_age_ms: Some(400),
+                timestamp_max_age_ms: None,
                 sync_mode: None,
                 lockstep_deadline_us: None,
             })

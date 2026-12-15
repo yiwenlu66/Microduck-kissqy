@@ -8,8 +8,9 @@ use crate::feetech::{Bus, Calibration};
 use crate::io::{IoError, Result, Sensors};
 use crate::model::NUM_JOINTS;
 use serde::{Serialize, Serializer};
+use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// HD1910/HLS present-speed contract used by HD1910 runtime a6dc9f98:
 /// duck_config.h SERVO_SPEED_UNIT and scs_bus.h applyMotorFb.
@@ -68,8 +69,19 @@ pub struct State {
     /// Pending final profile at 48 on relax ([E8 03, P before arm, D=0]).
     test_restore: Option<Vec<(u8, Vec<u8>)>>,
     applied: bool,
-    velocity_delay: Option<(Instant, [f64; NUM_JOINTS])>,
+    velocity_history: VecDeque<(Instant, [f64; NUM_JOINTS])>,
 }
+
+/// How far in the past the reported joint speed comes from.
+///
+/// Training randomizes the observation over one 50 Hz frame, i.e. up to 20 ms, and the
+/// hardware used to report exactly one buffered read. At 100 Hz that was 10 ms, so the
+/// same policy saw a different robot from the one it trained on. Expressed in time, the
+/// delay is the same at any control rate.
+const VELOCITY_DELAY: Duration = Duration::from_millis(20);
+/// Samples older than this are only kept to survive a stall; beyond it the honest answer
+/// is the fresh measurement rather than a minute-old speed.
+const VELOCITY_DELAY_MAX_AGE: Duration = Duration::from_millis(100);
 
 impl State {
     pub fn inspect(&mut self, bus: &mut Bus, calibration: &Calibration) -> Result<()> {
@@ -199,7 +211,7 @@ impl State {
 
     pub fn disarm(&mut self, bus: &mut Bus, restore_custom: bool) -> Result<()> {
         self.applied = false;
-        self.velocity_delay = None;
+        self.velocity_history.clear();
         if restore_custom && self.test_restore.is_none() {
             // Restore the FINAL pre-arm P/D/limit tuple directly. Restoring model
             // P first would overwrite an already-completed pre-arm restoration
@@ -232,16 +244,30 @@ impl State {
         fresh: &[bool; NUM_JOINTS],
     ) {
         let current = sensors.velocities;
-        if let Some((previous, velocity)) = self.velocity_delay {
-            if now.duration_since(previous).as_secs_f64() <= 0.1 {
-                for i in 0..NUM_JOINTS {
-                    if fresh[i] {
-                        sensors.velocities[i] = velocity[i];
-                    }
+        self.velocity_history.push_back((now, current));
+        while let Some(&(at, _)) = self.velocity_history.front() {
+            if now.saturating_duration_since(at) > VELOCITY_DELAY_MAX_AGE {
+                self.velocity_history.pop_front();
+            } else {
+                break;
+            }
+        }
+        // Pick the prior sample whose age is closest to `VELOCITY_DELAY` (20 ms), preferring
+        // the newer sample on a tie. Using `>= 20 ms` directly would jump to two frames old
+        // (~40 ms) on every 50 Hz tick that wakes 0.2 ms early.
+        let chosen = self
+            .velocity_history
+            .iter()
+            .rev()
+            .filter(|(at, _)| *at != now)
+            .min_by_key(|(at, _)| now.saturating_duration_since(*at).abs_diff(VELOCITY_DELAY));
+        if let Some((_, velocity)) = chosen {
+            for i in 0..NUM_JOINTS {
+                if fresh[i] {
+                    sensors.velocities[i] = velocity[i];
                 }
             }
         }
-        self.velocity_delay = Some((now, current));
     }
 
     pub fn diagnostics(&self) -> Diagnostics {
@@ -290,7 +316,38 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn native_velocity_uses_one_sample_delay_and_resets_after_long_gap() {
+    fn native_velocity_uses_twenty_milliseconds_of_history_at_any_loop_rate() {
+        // One 50 Hz frame of observation delay, expressed in time: the policy must see the
+        // same robot whatever the motor loop runs at.
+        for (hz, expected) in [(50u32, 9.0), (100u32, 8.0)] {
+            let mut state = State::default();
+            let now = Instant::now();
+            let fresh = [true; NUM_JOINTS];
+            let step = Duration::from_micros(1_000_000 / u64::from(hz));
+            let mut sensors = Sensors::default();
+            for tick in 0..=10u32 {
+                sensors.velocities.fill(f64::from(tick));
+                state.delay_velocity(now + step * tick, &mut sensors, &fresh);
+            }
+            // Tick 10 is the newest sample; the reported speed is the prior sample closest
+            // to 20 ms old, i.e. tick 9 at 50 Hz and tick 8 at 100 Hz.
+            assert_eq!(sensors.velocities[0], expected, "{hz} Hz");
+        }
+        // Negative wake jitter at 50 Hz (19 ms dt) must stay on the 1-frame-old sample
+        // instead of jumping to 2 frames (~40 ms) old.
+        let mut state = State::default();
+        let now = Instant::now();
+        let fresh = [true; NUM_JOINTS];
+        let mut sensors = Sensors::default();
+        for (ms, v) in [(0u64, 1.0), (20, 2.0), (39, 3.0)] {
+            sensors.velocities.fill(v);
+            state.delay_velocity(now + Duration::from_millis(ms), &mut sensors, &fresh);
+        }
+        assert_eq!(sensors.velocities[0], 2.0);
+    }
+
+    #[test]
+    fn native_velocity_delay_survives_a_stall_then_falls_back_to_the_measurement() {
         let mut state = State::default();
         let now = Instant::now();
         let fresh = [true; NUM_JOINTS];
@@ -300,16 +357,13 @@ mod tests {
         };
         state.delay_velocity(now, &mut sensors, &fresh);
         assert_eq!(sensors.velocities, [1.; NUM_JOINTS]);
-        // Training randomizes zero/one-frame observation delay. Use one prior speed
-        // sample on hardware; no legacy exponential smoothing is added.
         sensors.velocities.fill(3.);
         state.delay_velocity(now + Duration::from_millis(20), &mut sensors, &fresh);
         assert_eq!(sensors.velocities, [1.; NUM_JOINTS]);
-        sensors.velocities.fill(-2.);
-        state.delay_velocity(now + Duration::from_millis(30), &mut sensors, &fresh);
-        assert_eq!(sensors.velocities, [3.; NUM_JOINTS]);
+        // Past the retention cap, reporting a minute-old speed would be worse than
+        // reporting the fresh measurement.
         sensors.velocities.fill(5.);
-        state.delay_velocity(now + Duration::from_millis(131), &mut sensors, &fresh);
+        state.delay_velocity(now + Duration::from_millis(151), &mut sensors, &fresh);
         assert_eq!(sensors.velocities, [5.; NUM_JOINTS]);
     }
 

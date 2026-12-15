@@ -271,6 +271,7 @@ def run_fake_suite(robotd_bin: Path) -> None:
                     break
                 time.sleep(0.05)
             assert snap and snap.ready
+            home_pose = list(snap.positions_rad)
 
             # A FIFO without a reader must be rejected without blocking the motor loop.
             fifo = tmpdir / "recorder.fifo"
@@ -290,7 +291,7 @@ def run_fake_suite(robotd_bin: Path) -> None:
             assert not c1.recorder_start("/dev/null")["accepted"]
 
             # Re-HOME while custom gains are active must restore the normal profile.
-            with c1.claim(ALL_JOINTS_MASK, ttl_ticks=200, max_age_ticks=20) as lease:
+            with c1.claim(ALL_JOINTS_MASK, ttl_ms=4000, command_max_age_ms=400) as lease:
                 assert c1.set_mode("external")["accepted"]
                 snap = c1.read_state()
                 lease.write(list(snap.positions_rad), kp=8, kd=3, torque_limit=800)
@@ -327,8 +328,8 @@ def run_fake_suite(robotd_bin: Path) -> None:
             assert c1.set_mode("builtin-policy")["accepted"]
 
             # A second lease's short age must not invalidate the first lease.
-            with c1.claim(mask=1, ttl_ticks=100, max_age_ticks=30) as a, \
-                 c2.claim(mask=2, ttl_ticks=30, max_age_ticks=1):
+            with c1.claim(mask=1, ttl_ms=2000, command_max_age_ms=600) as a, \
+                 c2.claim(mask=2, ttl_ms=600, command_max_age_ms=20):
                 assert c1.set_mode("external", max_rate_rad_s=2.5)["accepted"]
                 snap = c1.wait_next_tick(snap.tick)
                 goal = list(snap.positions_rad)
@@ -342,7 +343,7 @@ def run_fake_suite(robotd_bin: Path) -> None:
             # While a custom controller owns the robot, policy/skill activation is refused
             # outright: accepting it would arm the built-in policy to launch the instant
             # control is handed back (REVIEW2 R3).
-            with c1.claim(mask=1, ttl_ticks=100, max_age_ticks=30) as a:
+            with c1.claim(mask=1, ttl_ms=2000, command_max_age_ms=600) as a:
                 assert c1.set_mode("external", max_rate_rad_s=10)["accepted"]
                 enabled = c1.enable(True)
                 assert not enabled["accepted"], enabled
@@ -359,8 +360,41 @@ def run_fake_suite(robotd_bin: Path) -> None:
                 assert c1.layout()["owned_mask"] == 0
                 assert c1.set_mode("external")["accepted"]
 
+            # `robot.enable(false)` from a custom controller returns to the home pose on every
+            # backend, not only on Feetech: the reply used to promise "returning to the home
+            # pose" while --fake froze the custom posture in place (REVIEW2 R6.2).
+            # Leave the mode the previous block entered, then enable before the custom
+            # controller takes over: an enable *during* custom mode is refused (R3), and the
+            # disable path below needs the policy to have been on.
+            assert c1.set_mode("builtin-policy")["accepted"]
+            assert c1.enable(True)["accepted"]
+            with c1.claim(mask=0b1, ttl_ms=2000, command_max_age_ms=300) as lease:
+                entered = c1.set_mode("external", max_rate_rad_s=10)
+                assert entered["accepted"], entered
+                target = list(c1.read_state().positions_rad)
+                target[0] += 0.35
+                for _ in range(10):
+                    lease.write(target)
+                    time.sleep(0.02)
+                time.sleep(0.2)
+                assert abs(c1.read_state().positions_rad[0] - target[0]) < 0.02
+                disabled = c1.enable(False)
+                assert disabled["accepted"], disabled
+                assert "home pose" in disabled["reason"], disabled
+                deadline = time.monotonic() + 1.5
+                while time.monotonic() < deadline:
+                    snap = c1.read_state()
+                    if abs(snap.positions_rad[0] - home_pose[0]) < 0.01:
+                        break
+                    time.sleep(0.05)
+                assert abs(snap.positions_rad[0] - home_pose[0]) < 0.01, (
+                    f"custom posture was frozen at {snap.positions_rad[0]} instead of the "
+                    f"home pose {home_pose[0]}"
+                )
+            assert c1.read_state().ready
+
             # A newly sequenced frame must still be fresh at publication.
-            with c1.claim(mask=1, ttl_ticks=100, max_age_ticks=30) as a:
+            with c1.claim(mask=1, ttl_ms=2000, command_max_age_ms=600) as a:
                 assert c1.set_mode("external", max_rate_rad_s=10)["accepted"]
                 time.sleep(0.08)
                 snap = c1.read_state()
@@ -380,7 +414,7 @@ def run_fake_suite(robotd_bin: Path) -> None:
                 assert c1.set_mode("builtin-policy")["accepted"]
 
             # An explicit production-age limit overrides the two-period default.
-            with c1.claim(mask=1, ttl_ticks=100, max_age_ms=500) as a:
+            with c1.claim(mask=1, ttl_ms=2000, timestamp_max_age_ms=500) as a:
                 assert c1.set_mode("external", max_rate_rad_s=10)["accepted"]
                 time.sleep(0.08)
                 snap = c1.read_state()
@@ -397,15 +431,15 @@ def run_fake_suite(robotd_bin: Path) -> None:
                 assert c1.set_mode("builtin-policy")["accepted"]
 
             # Claim joints 0 and 5 (mask = 0b100001) on c1.
-            lease1 = c1.claim(mask=0b100001, ttl_ticks=18, max_age_ticks=3, sync_mode="latest")
+            lease1 = c1.claim(mask=0b100001, ttl_ms=360, command_max_age_ms=60, sync_mode="latest")
             # Overlapping claim on c2 must be DENIED.
             try:
-                c2.claim(mask=0b1, ttl_ticks=20)
+                c2.claim(mask=0b1, ttl_ms=400)
                 raise AssertionError("overlapping claim should have been denied")
             except RpcError as exc:
                 assert "claimed" in str(exc) or "refused" in str(exc)
             # Disjoint claim on c2 (joint 1) must succeed!
-            lease2 = c2.claim(mask=0b10, ttl_ticks=40, max_age_ticks=5)
+            lease2 = c2.claim(mask=0b10, ttl_ms=800, command_max_age_ms=100)
             lease2.release()
 
             # Enter external mode and drive joint 0 -> +0.35, joint 5 -> -0.25.
@@ -646,7 +680,7 @@ device = "default"
             # closed-loop balance controller over SHM (captured standing pose + hip_pitch/ankle
             # pitch trim at HOME stiffness, plus a gentle head nod on neck_pitch joint 5).
             hold_pose = list(snap.positions_rad)
-            with client.claim(ALL_JOINTS_MASK, ttl_ticks=60, max_age_ticks=5, sync_mode="latest") as lease:
+            with client.claim(ALL_JOINTS_MASK, ttl_ms=1200, command_max_age_ms=100, sync_mode="latest") as lease:
                 entry_tick = client.read_state().tick
                 res = client.set_mode("external", max_rate_rad_s=7.5)
                 assert res["accepted"] and res["mode"] == "external", res
@@ -677,7 +711,7 @@ device = "default"
                     lease.write(cmd, kp=kp, kd=kd, torque_limit=tl)
                     ticks_held += 1
                     if time.monotonic() - last_renew >= 0.4:
-                        lease.renew(60)
+                        lease.renew(1200)
                         last_renew = time.monotonic()
 
                 assert ticks_held >= 50, f"expected >=50 ticks in 2s, got {ticks_held}"
@@ -907,7 +941,7 @@ device = "default"
             # Recorder must describe actual wire outcomes, not unsent requests.
             rec_path = tmpdir / "wire-outcomes.bin"
             assert client.recorder_start(str(rec_path))["accepted"]
-            with client.claim(1 << 8, ttl_ticks=200, max_age_ticks=100) as lease:
+            with client.claim(1 << 8, ttl_ms=4000, command_max_age_ms=2000) as lease:
                 assert client.set_mode("external")["accepted"]
                 target = list(client.read_state().positions_rad)
                 target[8] = 0.1
@@ -948,7 +982,7 @@ device = "default"
                 time.sleep(1.0)
 
             # Custom P8/D3/800 must be restored during an explicit HOME ramp.
-            with client.claim(ALL_JOINTS_MASK, ttl_ticks=200, max_age_ticks=20) as lease:
+            with client.claim(ALL_JOINTS_MASK, ttl_ms=4000, command_max_age_ms=400) as lease:
                 assert client.set_mode("external")["accepted"]
                 snap = client.read_state()
                 for _ in range(5):
@@ -976,7 +1010,7 @@ device = "default"
             time.sleep(0.4)
             enabled = client.enable(True)
             assert enabled["accepted"], enabled
-            with client.claim(1 << 7, ttl_ticks=150, max_age_ticks=20) as lease:
+            with client.claim(1 << 7, ttl_ms=3000, command_max_age_ms=400) as lease:
                 assert client.set_mode("external", max_rate_rad_s=5)["accepted"]
                 snap = client.read_state()
                 target = list(snap.positions_rad)
@@ -998,7 +1032,7 @@ device = "default"
             # R17 `LB`/skill activation and Start must be refused while a custom controller
             # is active, and handback must leave the policy disabled because the enable was
             # never accepted (REVIEW2 R3, the reproduction from the first torque-on plan).
-            with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as lease:
+            with client.claim(1 << 7, ttl_ms=4000, command_max_age_ms=2000) as lease:
                 assert client.set_mode("external", max_rate_rad_s=5)["accepted"]
                 stand = client._rpc("robot.do", {"skill": "stand_test"})[0]
                 assert not stand["accepted"], stand
@@ -1018,7 +1052,7 @@ device = "default"
                 assert abs(client.read_state().positions_rad[0] - held.positions_rad[0]) < 0.02
 
             # A rejected replacement must leave the existing external controller and gains intact.
-            with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as lease:
+            with client.claim(1 << 7, ttl_ms=4000, command_max_age_ms=2000) as lease:
                 assert client.set_mode("external", max_rate_rad_s=5)["accepted"]
                 snap = client.read_state()
                 target = list(snap.positions_rad)
@@ -1050,7 +1084,7 @@ device = "default"
                     time.sleep(1.0)
                     assert client.enable(True)["accepted"]
                     time.sleep(0.2)
-                with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as lease:
+                with client.claim(1 << 7, ttl_ms=4000, command_max_age_ms=2000) as lease:
                     assert client.set_mode("external", max_rate_rad_s=5)["accepted"]
                     target = list(client.read_state().positions_rad)
                     target[7] = 0.30
@@ -1122,7 +1156,7 @@ device = "default"
             # joint: the slew anchor accumulates the physical target and is only quantized when
             # the goal reaches the wire (REVIEW2 R4, at 100 Hz where one tick is 0.46 counts).
             assert client.set_loop_rate(100)["accepted"]
-            with client.claim(1 << 7, ttl_ticks=400, max_age_ticks=40) as lease:
+            with client.claim(1 << 7, ttl_ms=8000, command_max_age_ms=800) as lease:
                 snap = client.read_state()
                 target = list(snap.positions_rad)
                 target[7] += 0.2
@@ -1147,8 +1181,8 @@ device = "default"
             assert client.set_loop_rate(50)["accepted"]
 
             # A short-age disjoint lease must not shorten another owner's command lifetime.
-            with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as a, \
-                 client.claim(1 << 8, ttl_ticks=40, max_age_ticks=1) as b:
+            with client.claim(1 << 7, ttl_ms=4000, command_max_age_ms=2000) as a, \
+                 client.claim(1 << 8, ttl_ms=800, command_max_age_ms=20) as b:
                 assert client.set_mode("external", max_rate_rad_s=12.5)["accepted"]
                 snap = client.wait_next_tick(snap.tick)
                 target = list(snap.positions_rad)
@@ -1169,7 +1203,7 @@ device = "default"
                 assert handback["accepted"], handback
 
             # An old client timestamp cannot produce either position or gain writes.
-            with client.claim(1 << 7, ttl_ticks=100, max_age_ticks=20) as a:
+            with client.claim(1 << 7, ttl_ms=2000, command_max_age_ms=400) as a:
                 assert client.set_mode("external", max_rate_rad_s=12.5)["accepted"]
                 time.sleep(0.08)
                 snap = client.read_state()
@@ -1194,7 +1228,7 @@ device = "default"
             # Claim all joints, enter external mode, and write custom gains on ONLY
             # joint 0 (ID 20: kp=12, kd=4, limit=800) and joint 2 (ID 22: kp=9, kd=2, limit=750).
             custom_start_ns = time.monotonic_ns()
-            with client.claim(ALL_JOINTS_MASK, ttl_ticks=80, max_age_ticks=5) as lease:
+            with client.claim(ALL_JOINTS_MASK, ttl_ms=1600, command_max_age_ms=100) as lease:
                 entry_tick = client.read_state().tick
                 res = client.set_mode("external", max_rate_rad_s=7.5)
                 assert res["accepted"] and res["mode"] == "external", res
@@ -1251,7 +1285,7 @@ device = "default"
             ), st_restored
 
             # Fall from a custom offset holds the measured pose before restoring stock gains.
-            with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as lease:
+            with client.claim(1 << 7, ttl_ms=4000, command_max_age_ms=2000) as lease:
                 assert client.set_mode("external", max_rate_rad_s=0.5)["accepted"]
                 target = list(client.read_state().positions_rad)
                 target[7] = 0.25
@@ -1290,7 +1324,7 @@ device = "default"
             # restoration has not been confirmed yet: entering custom mode discharges or
             # carries that obligation instead of letting restore_after_fall replace the
             # controller the client was just told about (REVIEW2 R5).
-            with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as lease:
+            with client.claim(1 << 7, ttl_ms=4000, command_max_age_ms=2000) as lease:
                 assert client.set_mode("external", max_rate_rad_s=0.5)["accepted"]
                 target = list(client.read_state().positions_rad)
                 target[7] = 0.2
@@ -1348,7 +1382,7 @@ device = "default"
                 time.sleep(0.3)
 
             # Relax retry must never reintroduce model P after restoring pre-arm P32.
-            with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as lease:
+            with client.claim(1 << 7, ttl_ms=4000, command_max_age_ms=2000) as lease:
                 assert client.set_mode("external")["accepted"]
                 target = list(client.read_state().positions_rad)
                 for _ in range(5):
@@ -1382,7 +1416,7 @@ device = "default"
                     break
                 time.sleep(0.05)
             assert snap and snap.ready
-            with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as lease:
+            with client.claim(1 << 7, ttl_ms=4000, command_max_age_ms=2000) as lease:
                 assert client.set_mode("external")["accepted"]
                 target = list(client.read_state().positions_rad)
                 for _ in range(5):

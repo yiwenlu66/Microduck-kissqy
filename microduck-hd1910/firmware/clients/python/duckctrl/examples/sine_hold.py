@@ -51,7 +51,7 @@ def main() -> None:
             raise SystemExit("robot is not ready (run robot.init / robot.enable first, or pass --init)")
 
         base_pos = list(snap.positions_rad)
-        with client.claim(ALL_JOINTS_MASK, ttl_ticks=60, max_age_ticks=5, sync_mode=args.sync) as lease:
+        with client.claim(ALL_JOINTS_MASK, ttl_ms=1200, command_max_age_ms=100, sync_mode=args.sync) as lease:
             mode = client.set_mode("external", sync_mode=args.sync)
             if not mode.get("accepted"):
                 raise SystemExit(f"setMode(external) refused: {mode}")
@@ -80,7 +80,7 @@ def main() -> None:
                     target_tick = snap.tick if args.sync == "lockstep" else 0
                     lease.write(cmd, kp=kp, kd=kd, torque_limit=tl, target_tick=target_tick)
                     if now - last_renew >= 0.4:
-                        lease.renew(60)
+                        lease.renew(1200)
                         last_renew = now
             except KeyboardInterrupt:
                 pass

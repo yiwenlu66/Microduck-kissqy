@@ -34,7 +34,12 @@ use crate::shm::{
 pub const ALL_JOINTS_MASK: u32 = (1u32 << NUM_JOINTS) - 1;
 const CONTROL_PLANE_CAPACITY: usize = 64;
 const MAX_REQUESTS_PER_TICK: usize = 8;
-const DEFAULT_MAX_AGE_TICKS: u64 = 5;
+/// Default command staleness: five 50 Hz ticks, so the fallback is a duration rather than a
+/// rate-dependent tick count.
+const DEFAULT_COMMAND_MAX_AGE_MS: u64 = 100;
+/// Longest lease lifetime accepted, so a typo cannot park a deadman past the operator's
+/// patience (10 minutes).
+const MAX_LEASE_MS: u64 = 600_000;
 const DEFAULT_LOCKSTEP_DEADLINE_US: u64 = 4_000;
 
 fn mode_to_u8(mode: Mode) -> u8 {
@@ -505,6 +510,94 @@ mod fall_supersede_tests {
         }
     }
 
+    /// A controller that fails, seen on a tick whose measured pose is non-finite, leaves
+    /// nothing to hold: the exit must drop any anchor rather than leave one behind, and must
+    /// keep normal goals gated on the native gain restoration instead of resuming at gains
+    /// nobody read back.
+    #[test]
+    fn lease_ttl_and_command_age_scale_with_loop_rate_in_milliseconds() {
+        let plane = ControlPlane::new(20_000_000, None);
+        let shm = plane.state_shm();
+        let mut bus = ExternalBus::new(Arc::clone(&shm));
+        let p50 = proto::ControllerClaimParams {
+            mask: 0b1,
+            ttl_ms: 1000,
+            command_max_age_ms: Some(100),
+            timestamp_max_age_ms: None,
+            sync_mode: None,
+            lockstep_deadline_us: None,
+        };
+        let c50 = bus.claim(1, 10, &p50);
+        assert!(c50.result.accepted);
+        assert_eq!(c50.result.expires_tick, 10 + 50);
+
+        shm.set_period_ns(10_000_000);
+        let p100 = proto::ControllerClaimParams {
+            mask: 0b10,
+            ttl_ms: 1000,
+            command_max_age_ms: Some(100),
+            timestamp_max_age_ms: None,
+            sync_mode: None,
+            lockstep_deadline_us: None,
+        };
+        let c100 = bus.claim(1, 10, &p100);
+        assert!(c100.result.accepted);
+        assert_eq!(c100.result.expires_tick, 10 + 100);
+        // Renewing the 50 Hz lease at 100 Hz uses the current 10 ms period.
+        let r100 = bus.renew(
+            20,
+            &proto::ControllerRenewParams {
+                token: c50.result.token.unwrap(),
+                ttl_ms: 1000,
+            },
+        );
+        assert!(r100.accepted);
+        assert_eq!(r100.expires_tick, 20 + 100);
+        assert_eq!(bus.ticks_for(100, "command_max_age_ms").unwrap(), 10);
+    }
+
+    struct AlwaysFails;
+    impl Controller for AlwaysFails {
+        fn step(&mut self, _state: &State) -> Result<Command, String> {
+            Err("controller failure".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_non_finite_frame_abandons_custom_mode_without_an_anchor_or_ungated_goals() {
+        let plane = ControlPlane::new(20_000_000, None);
+        let mut host = ControllerHost::new(&plane, 0, false);
+        let mut safety = Safety::new(FakeIo::at([0.0; NUM_JOINTS]), SafetyConfig::default());
+        safety.set_torque(true).expect("fake torque on");
+        let state = addressed_state();
+        let mut replacement = Manager::new(5.0).expect("rate");
+        replacement
+            .select(Mode::External, Box::new(AlwaysFails), &state)
+            .expect("external controller");
+        host.manager = replacement;
+        host.custom_active = true;
+        host.gains_dirty = true;
+        host.confirmed_gains = Some(state.confirmed_gains);
+        host.last_command = Command::measured(&state);
+        host.handback_anchor = Some(state.sensors.positions);
+
+        // First step consumes the captured first frame; the second sees the bad sample.
+        let _ = host.step_custom(Some(&state.sensors), [0.0; NUM_JOINTS], gates(2), &plane);
+        let mut broken = state.sensors;
+        broken.positions[3] = f64::NAN;
+        let step = host.step_custom(Some(&broken), [0.0; NUM_JOINTS], gates(3), &plane);
+        assert!(step.command.is_none());
+        assert!(!host.is_custom());
+        assert!(
+            host.handback_anchor.is_none(),
+            "a non-finite frame cannot anchor a ramp"
+        );
+        assert!(
+            host.blocks_normal_goals(),
+            "goals must stay blocked until the native gains are restored"
+        );
+    }
+
     /// A fall whose gain restoration never confirmed must not swallow the controller a client
     /// enters right after: `handle_set_mode` may not leave `fall_hold` where the next
     /// `step_custom` will command it and `restore_after_fall` will replace the new controller.
@@ -582,7 +675,7 @@ struct ActiveLease {
     mask: u32,
     lease_generation: u64,
     expires_tick: u64,
-    max_age_ticks: u64,
+    command_max_age_ms: u64,
     max_age_ns: Option<u64>,
     sync_mode: SyncMode,
     shm: CmdShm,
@@ -627,6 +720,21 @@ impl ExternalBus {
             active_mask: 0,
             last_recv_ns: 0,
         }
+    }
+
+    /// The control period this bus converts lease durations against.
+    fn period_ns(&self) -> u64 {
+        self.state_shm.period_ns().max(1)
+    }
+
+    /// Convert a lease duration in milliseconds to control ticks, rounding up so the
+    /// deadman is never shorter than the client asked for.
+    fn ticks_for(&self, ms: u64, what: &str) -> Result<u64, String> {
+        if ms == 0 || ms > MAX_LEASE_MS {
+            return Err(format!("{what} must be in 1..={MAX_LEASE_MS} ms"));
+        }
+        let ticks = (ms.saturating_mul(1_000_000)).div_ceil(self.period_ns());
+        Ok(ticks.max(1))
     }
 
     fn leased_mask(&self) -> u32 {
@@ -679,14 +787,22 @@ impl ExternalBus {
             }
             None => self.default_sync_mode,
         };
-        let max_age_ticks = params.max_age_ticks.unwrap_or(DEFAULT_MAX_AGE_TICKS);
-        if max_age_ticks == 0 {
-            return fail("max_age_ticks must be >= 1".into());
+        let command_max_age_ms = params
+            .command_max_age_ms
+            .unwrap_or(DEFAULT_COMMAND_MAX_AGE_MS);
+        if let Err(e) = self.ticks_for(command_max_age_ms, "command_max_age_ms") {
+            return fail(e);
         }
-        let max_age_ns = match params.max_age_ms {
+        let ttl_ticks = match self.ticks_for(params.ttl_ms, "ttl_ms") {
+            Ok(ticks) => ticks,
+            Err(e) => return fail(e),
+        };
+        let max_age_ns = match params.timestamp_max_age_ms {
             Some(ms) => match ms.checked_mul(1_000_000).filter(|ns| *ns > 0) {
                 Some(ns) => Some(ns),
-                None => return fail("max_age_ms must be positive and fit in nanoseconds".into()),
+                None => {
+                    return fail("timestamp_max_age_ms must be positive and fit in nanoseconds".into())
+                }
             },
             None => None,
         };
@@ -697,12 +813,12 @@ impl ExternalBus {
             Ok(t) => t,
             Err(e) => return fail(format!("failed to generate lease token: {e}")),
         };
-        if let Err(e) = self.book.claim(token, params.mask, tick, params.ttl_ticks) {
+        if let Err(e) = self.book.claim(token, params.mask, tick, ttl_ticks) {
             return fail(e.to_owned());
         }
         let lease_generation = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
-        let expires_tick = tick.saturating_add(params.ttl_ticks);
+        let expires_tick = tick.saturating_add(ttl_ticks);
 
         let (shm, client_fd) =
             match CmdShm::create(instance_id, lease_generation, token, params.mask) {
@@ -718,7 +834,7 @@ impl ExternalBus {
             mask: params.mask,
             lease_generation,
             expires_tick,
-            max_age_ticks,
+            command_max_age_ms,
             max_age_ns,
             sync_mode,
             shm,
@@ -755,9 +871,19 @@ impl ExternalBus {
                 };
             }
         };
-        match self.book.renew(token, tick, params.ttl_ticks) {
+        let ttl_ticks = match self.ticks_for(params.ttl_ms, "ttl_ms") {
+            Ok(ticks) => ticks,
+            Err(e) => {
+                return proto::ControllerRenewResult {
+                    accepted: false,
+                    reason: Some(e),
+                    expires_tick: 0,
+                }
+            }
+        };
+        match self.book.renew(token, tick, ttl_ticks) {
             Ok(()) => {
-                let expires_tick = tick.saturating_add(params.ttl_ticks);
+                let expires_tick = tick.saturating_add(ttl_ticks);
                 if let Some(lease) = self.leases.iter_mut().find(|l| l.token == token) {
                     lease.expires_tick = expires_tick;
                 }
@@ -892,12 +1018,17 @@ impl ExternalBus {
 
     fn step_external(&mut self, state: &State) -> Result<Command, String> {
         let _ = self.poll_shm(state.tick);
+        let period_ns = self.period_ns();
         let leases = &self.leases;
         let (expired_mask, _stale_mask, slots) = self.book.sample_by_age(state.tick, |token| {
             leases
                 .iter()
                 .find(|lease| lease.token == token)
-                .map(|lease| lease.max_age_ticks)
+                .map(|lease| {
+                    (lease.command_max_age_ms.saturating_mul(1_000_000))
+                        .div_ceil(period_ns)
+                        .max(1)
+                })
                 .expect("every lease book entry has an external lease")
         });
         if expired_mask != 0 {
@@ -1232,11 +1363,8 @@ impl ControllerHost {
                 };
                 if let Err(err) = self.manager.hold(&state) {
                     tracing::warn!(error = %err, "hold capture failed on robot.stop; dropping to limp");
-                    self.manager.limp();
-                    self.custom_active = false;
-                    self.static_owned_mask = 0;
+                    self.abandon_custom_mode(plane);
                     self.last_error = Some(err.to_owned());
-                    self.needs_gain_restore = self.gains_dirty;
                     return true;
                 }
                 self.static_owned_mask = ALL_JOINTS_MASK;
@@ -1248,6 +1376,26 @@ impl ControllerHost {
         }
 
         false
+    }
+
+    /// Leave custom mode when the measured pose or the confirmed gains are unusable.
+    ///
+    /// No handback anchor can be derived from a non-finite frame, so this clears the anchor
+    /// instead of leaving one behind, and it keeps `needs_gain_restore` set so normal goals
+    /// stay blocked until the native profile is restored and confirmed — a jump here would be
+    /// a jump at gains nobody read back.
+    fn abandon_custom_mode(&mut self, plane: &ControlPlane) {
+        self.manager.limp();
+        self.external_bus.lock().unwrap().invalidate_all();
+        plane.bump_generation();
+        self.custom_active = false;
+        self.static_owned_mask = 0;
+        self.last_command = None;
+        self.fall_hold = None;
+        self.fall_restore_pending = false;
+        self.handback_anchor = None;
+        self.confirmed_gains = None;
+        self.needs_gain_restore = self.gains_dirty;
     }
 
     /// Bound normal goals from the last successfully transmitted custom goal.
@@ -1909,8 +2057,7 @@ impl ControllerHost {
                             }
                         }
                         Ok(None) => {
-                            self.custom_active = false;
-                            self.static_owned_mask = 0;
+                            self.abandon_custom_mode(plane);
                             CustomStep {
                                 targets: hold,
                                 command: None,
@@ -1939,8 +2086,7 @@ impl ControllerHost {
                                     label: Cow::Borrowed("custom_hold"),
                                 }
                             } else {
-                                self.custom_active = false;
-                                self.static_owned_mask = 0;
+                                self.abandon_custom_mode(plane);
                                 CustomStep {
                                     targets: hold,
                                     command: None,

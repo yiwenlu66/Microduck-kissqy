@@ -2823,12 +2823,16 @@ pub struct ControllerLayoutResult {
 #[serde(deny_unknown_fields)]
 pub struct ControllerClaimParams {
     pub mask: u32,
-    pub ttl_ticks: u64,
+    /// Lease lifetime in milliseconds, converted to control ticks at claim time so the
+    /// deadman is the same wall-clock duration at 50 or 100 Hz.
+    pub ttl_ms: u64,
+    /// How stale a submitted frame may be before its joints fall back to hold, in
+    /// milliseconds. Defaults to five 50 Hz ticks.
     #[serde(default)]
-    pub max_age_ticks: Option<u64>,
+    pub command_max_age_ms: Option<u64>,
     /// Maximum client production age in milliseconds; defaults to two control periods.
     #[serde(default)]
-    pub max_age_ms: Option<u64>,
+    pub timestamp_max_age_ms: Option<u64>,
     #[serde(default)]
     pub sync_mode: Option<String>,
     #[serde(default)]
@@ -2855,7 +2859,8 @@ pub struct ControllerClaimResult {
 #[serde(deny_unknown_fields)]
 pub struct ControllerRenewParams {
     pub token: String,
-    pub ttl_ticks: u64,
+    /// New lease lifetime in milliseconds.
+    pub ttl_ms: u64,
 }
 
 /// Answer to [`method::CONTROLLER_RENEW`].
@@ -6942,9 +6947,9 @@ mod tests {
 
         let claim = ControllerClaimParams {
             mask: 0x7fff,
-            ttl_ticks: 50,
-            max_age_ticks: Some(5),
-            max_age_ms: Some(40),
+            ttl_ms: 1000,
+            command_max_age_ms: Some(100),
+            timestamp_max_age_ms: Some(40),
             sync_mode: Some("latest".into()),
             lockstep_deadline_us: Some(4000),
         };
@@ -6954,7 +6959,7 @@ mod tests {
             claim
         );
         assert!(
-            serde_json::from_str::<ControllerClaimParams>(r#"{"mask":1,"ttl_ticks":5,"bogus":1}"#)
+            serde_json::from_str::<ControllerClaimParams>(r#"{"mask":1,"ttl_ms":100,"bogus":1}"#)
                 .is_err()
         );
 
