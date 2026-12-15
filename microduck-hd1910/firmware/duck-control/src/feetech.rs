@@ -2018,6 +2018,9 @@ pub struct FeetechDiagnostics {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FeetechControlStatus {
     pub all_joints_fresh: bool,
+    /// The HD-1910 arm path still owes the pre-arm gain restoration left by an
+    /// interrupted relax; it refuses torque-on until that is discharged.
+    pub restore_pending: bool,
     pub imu_mount_verified: bool,
     pub imu_ready: bool,
     pub torque_state_confirmed: Option<bool>,
@@ -2028,6 +2031,7 @@ impl From<&FeetechDiagnostics> for FeetechControlStatus {
     fn from(diagnostics: &FeetechDiagnostics) -> Self {
         Self {
             all_joints_fresh: diagnostics.all_joints_fresh,
+            restore_pending: diagnostics.hd1910.restore_pending,
             imu_mount_verified: diagnostics.imu_mount_verified,
             imu_ready: diagnostics.imu_ready,
             torque_state_confirmed: diagnostics.torque_state_confirmed,
@@ -2862,6 +2866,7 @@ impl RobotIo for FeetechIo {
     fn feetech_control_status(&self) -> Option<FeetechControlStatus> {
         let now = Instant::now();
         Some(FeetechControlStatus {
+            restore_pending: self.hd1910.restore_pending(),
             all_joints_fresh: !self.latest_joints.is_empty()
                 && (0..self.latest_joints.len()).all(|i| {
                     self.joint_missing[i] == 0

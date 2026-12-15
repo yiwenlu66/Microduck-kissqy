@@ -190,6 +190,13 @@ impl State {
         Ok(())
     }
 
+    /// Whether the pre-arm gain restoration is still owed. The arm path refuses
+    /// torque-on while this is true, so callers that intend to re-arm must
+    /// discharge it first (a torque-off while already limp does exactly that).
+    pub fn restore_pending(&self) -> bool {
+        self.restore.is_some() || self.test_restore.is_some()
+    }
+
     pub fn disarm(&mut self, bus: &mut Bus, restore_custom: bool) -> Result<()> {
         self.applied = false;
         self.velocity_delay = None;
@@ -245,7 +252,7 @@ impl State {
             goal_speed_raw: 0,
             acceleration_policy: "preserve_register_41_never_written",
             temporary_gains_applied: self.applied,
-            restore_pending: self.restore.is_some() || self.test_restore.is_some(),
+            restore_pending: self.restore_pending(),
             registers_before_arm: self.snapshots.clone(),
             servo_parameters: self.test_parameters,
         }

@@ -471,6 +471,20 @@ def run_fake_suite(robotd_bin: Path) -> None:
                 time.sleep(0.02)
             assert s_shm and s_shm.mode_name == "limp" and not s_shm.torque_on
 
+            # Confirmed torque is not the same as unconfirmed torque: the client must be
+            # able to tell a robot that refused to disarm from one that did.
+            assert shm_module.STATE_FLAG_TORQUE_UNKNOWN == 1 << 7
+            assert shm_module.MODE_NAMES == {
+                0: "limp",
+                1: "hold",
+                2: "builtin-policy",
+                3: "plugin",
+                4: "external",
+                5: "unknown",
+            }
+            assert not s_shm.torque_unknown
+            assert s_shm.flags & shm_module.STATE_FLAG_TORQUE_UNKNOWN == 0
+
         print("OK fake suite: claim/conflict/robot.state/expiry->hold/plugins/relax-override")
     finally:
         if sub is not None:
@@ -1223,6 +1237,55 @@ device = "default"
                         if e.get("monotonic_ns", 0) >= retry_start and e.get("instruction") == "SYNC_WRITE"
                         and e.get("address") in (48,50) for r in e["writes"]]
                 assert all(r["data"] in ([232,3,32,0], [32]) for r in rows), rows
+
+            # A torque-off confirmed on every servo, followed by a failed pre-arm register
+            # restoration, is a limp robot: `robot.relax` must report limp (not unknown), and
+            # the next `robot.init` must energise it rather than ramp for two seconds behind
+            # an unconfirmed torque state.
+            time.sleep(0.2)
+            assert client.init()["accepted"]
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                snap = client.read_state()
+                if snap and snap.ready:
+                    break
+                time.sleep(0.05)
+            assert snap and snap.ready
+            with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as lease:
+                assert client.set_mode("external")["accepted"]
+                target = list(client.read_state().positions_rad)
+                for _ in range(5):
+                    lease.write(target, kp=8, kd=3, torque_limit=800)
+                    time.sleep(0.02)
+                # The torque-off succeeds; only the pre-arm register restoration loses its
+                # readback, which is exactly the split-brain state REVIEW2 R2 describes.
+                ctl({"op": "fault", "kind": "missing", "id": 32, "opcode": 130, "address": 48, "count": 1})
+                assert client.relax()["accepted"]
+                time.sleep(0.3)
+                servos = ctl({"op": "status"})["servos"]
+                assert all(s["torque"] == 0 for s in servos), servos
+                snap = client.read_state()
+                assert snap.mode_name == "limp" and not snap.torque_on and not snap.ready, snap
+                assert not (snap.flags & (1 << 7)), (
+                    "torque is confirmed off on all 15 servos, so the mode must not be unknown"
+                )
+                assert client.layout()["mode"] == "limp"
+                # Recovery must re-energise: register 40 goes back to 1, and HOME completes.
+                init_start = time.monotonic_ns()
+                assert client.init()["accepted"]
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    snap = client.read_state()
+                    if snap and snap.ready:
+                        break
+                    time.sleep(0.05)
+                assert snap and snap.ready, (snap, ctl({"op": "status"}))
+                assert snap.torque_on and not (snap.flags & (1 << 7)), snap
+                assert all(s["torque"] == 1 for s in ctl({"op": "status"})["servos"])
+                reenable = [event for event in map(json.loads, wire_log.read_text().splitlines())
+                            if event.get("monotonic_ns", 0) >= init_start
+                            and event.get("instruction") == "SYNC_WRITE" and event.get("address") == 40]
+                assert any(row["data"] == [1] for e in reenable for row in e["writes"]), reenable
 
             # A failed torque readback during HOME cannot be reported as accepted
             # or allow the HOME ramp to finish and report Ready.

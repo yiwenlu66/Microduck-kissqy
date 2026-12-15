@@ -32,6 +32,9 @@ STATE_FLAG_IMU_READY = 1 << 3
 STATE_FLAG_SENSORS_FRESH = 1 << 4
 STATE_FLAG_CUSTOM_ACTIVE = 1 << 5
 STATE_FLAG_LOCKSTEP_WAITING = 1 << 6
+# The last torque-off attempt was not confirmed by readback: the mode is reported as
+# unknown and no caller may treat the robot as limp or ready.
+STATE_FLAG_TORQUE_UNKNOWN = 1 << 7
 
 MODE_NAMES = {
     0: "limp",
@@ -39,6 +42,7 @@ MODE_NAMES = {
     2: "builtin-policy",
     3: "plugin",
     4: "external",
+    5: "unknown",
 }
 
 JOINT_NAMES = (
@@ -307,6 +311,10 @@ class StateSnapshot:
     @property
     def sensors_fresh(self) -> bool:
         return bool(self.flags & STATE_FLAG_SENSORS_FRESH)
+
+    @property
+    def torque_unknown(self) -> bool:
+        return bool(self.flags & STATE_FLAG_TORQUE_UNKNOWN)
 
     @property
     def custom_active(self) -> bool:

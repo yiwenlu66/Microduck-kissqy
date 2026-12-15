@@ -2674,43 +2674,66 @@ async fn control_loop<T: RobotIo>(
                     // when the next Start enables the walking policy.
                     controller.reset_for_home();
                 }
-                match (bringup, sensors.as_ref()) {
+                match (bringup, safety.confirmed_torque(), sensors.as_ref()) {
                     // Unlike `enable`, this needs no policy: "stand up" is a reasonable thing to ask of
                     // a robot with no walking network at all, and it is what a bench robot needs before
                     // anything else can be tested.
-                    (Bringup::Limp, Some(sensors)) => match safety.set_torque(true) {
-                        Ok(()) => {
-                            if !feetech
-                                && seated_boot
-                                && controller.as_ref().is_some_and(|c| c.has_sitstand())
-                            {
-                                seated_boot = false;
-                                tracing::warn!(
-                                    "robot.init: seated boot — rising via the sitstand policy"
-                                );
-                                controller
-                                    .as_mut()
-                                    .expect("checked above")
-                                    .begin_boot_rise();
-                                bringup = Bringup::Ready;
-                            } else {
-                                tracing::warn!(
-                                    ?HOME_RAMP,
-                                    "robot.init: torque on, ramping to home"
-                                );
-                                bringup = Bringup::Homing {
-                                    from: sensors.positions,
-                                    since: tick_start,
-                                };
-                            }
+                    //
+                    // Keyed on the torque readback, not on `bringup`: after a partial
+                    // `robot.relax` the ramp state can still say `Ready` while every servo
+                    // is limp, and a "re-home from the current pose" then ramps for two
+                    // seconds with every write suppressed and never energises anything.
+                    (_, _, Some(sensors)) if safety.confirmed_torque() != Some(true) => {
+                        // An interrupted relax can leave the backend owing a pre-arm
+                        // restoration, which its arm path refuses to override ("relax
+                        // first"). Discharge it here, while the robot is confirmed off and
+                        // nothing can move, rather than leaving `init` a silent no-op.
+                        if safety.confirmed_torque() == Some(false)
+                            && safety
+                                .feetech_control_status()
+                                .is_some_and(|status| status.restore_pending)
+                            && let Err(e) = safety.set_torque(false)
+                        {
+                            tracing::warn!(
+                                error = %e,
+                                "robot.init: could not discharge a pending gain restoration"
+                            );
                         }
-                        Err(e) => tracing::warn!(error = %e, "cannot enable torque"),
-                    },
-                    // Already up: ramp back to home from wherever the joints are, as the
-                    // prototype's init_position always does — Start on a robot stopped
-                    // mid-crouch must not hand the policy that crouch as its starting pose.
-                    // The policy holds off while Homing runs and resumes at Ready.
-                    (Bringup::Ready, Some(sensors)) => {
+                        match safety.set_torque(true) {
+                            Ok(()) => {
+                                if !feetech
+                                    && seated_boot
+                                    && controller.as_ref().is_some_and(|c| c.has_sitstand())
+                                {
+                                    seated_boot = false;
+                                    tracing::warn!(
+                                        "robot.init: seated boot — rising via the sitstand policy"
+                                    );
+                                    controller
+                                        .as_mut()
+                                        .expect("checked above")
+                                        .begin_boot_rise();
+                                    bringup = Bringup::Ready;
+                                } else {
+                                    tracing::warn!(
+                                        ?HOME_RAMP,
+                                        "robot.init: torque on, ramping to home"
+                                    );
+                                    bringup = Bringup::Homing {
+                                        from: sensors.positions,
+                                        since: tick_start,
+                                    };
+                                }
+                            }
+                            Err(e) => tracing::warn!(error = %e, "cannot enable torque"),
+                        }
+                    }
+                    // Already up (or up but with stale ramp bookkeeping): ramp back to home
+                    // from wherever the joints are, as the prototype's init_position always
+                    // does — Start on a robot stopped mid-crouch must not hand the policy
+                    // that crouch as its starting pose. The policy holds off while Homing
+                    // runs and resumes at Ready.
+                    (Bringup::Ready | Bringup::Limp | Bringup::TorqueUnknown, _, Some(sensors)) => {
                         tracing::warn!(?HOME_RAMP, "robot.init: re-homing from the current pose");
                         bringup = Bringup::Homing {
                             from: sensors.positions,
@@ -2719,7 +2742,7 @@ async fn control_loop<T: RobotIo>(
                     }
                     // Mid-ramp, or no sample to ramp from: nothing to do, and saying so beats
                     // a silent no-op.
-                    (state, _) => tracing::info!(?state, "robot.init: nothing to bring up"),
+                    (state, _, _) => tracing::info!(?state, "robot.init: nothing to bring up"),
                 }
             }
             Some(intents::PowerRequest::Home) => {
@@ -2732,23 +2755,38 @@ async fn control_loop<T: RobotIo>(
                     hold = duck_control::deployment::home();
                 }
             }
-            Some(intents::PowerRequest::Relax) => match safety.set_torque(false) {
-                Ok(()) => {
-                    tracing::warn!("robot.relax: torque off");
-                    // Back to the start, so the next `init` or Start ramps from wherever the robot
-                    // ends up rather than assuming it is still at the home pose.
-                    bringup = Bringup::Limp;
-                    was_driving = false;
-                    if feetech && let Some(controller) = controller.as_mut() {
-                        // A stopped policy-origin LB must not leave a frozen
-                        // active timer that blocks the next limp recovery.
-                        controller.reset_for_home();
+            Some(intents::PowerRequest::Relax) => {
+                // `robot.relax` is a torque-off request, so what the loop may claim is
+                // decided by the hardware readback, never by the disarm call's own return:
+                // a lost register-48 restoration after a successful torque-off is a limp
+                // robot, while a dropped servo readback is not.
+                if let Err(e) = safety.set_torque(false) {
+                    tracing::warn!(error = %e, "cannot cut torque; the robot is still powered");
+                }
+                was_driving = false;
+                if feetech && let Some(controller) = controller.as_mut() {
+                    // A stopped policy-origin LB must not leave a frozen
+                    // active timer that blocks the next limp recovery.
+                    controller.reset_for_home();
+                }
+                match safety.confirmed_torque() {
+                    Some(false) => {
+                        tracing::warn!("robot.relax: torque off");
+                        // Back to the start, so the next `init` or Start ramps from where
+                        // the robot ends up rather than assuming it is still at HOME.
+                        bringup = Bringup::Limp;
+                    }
+                    // Torque is on, or the cut could not be confirmed. Either way the
+                    // ramp bookkeeping is a lie: cancel it instead of finishing to
+                    // `Ready` with a servo still stiff (or a limp robot hidden by the
+                    // state machine).
+                    state => {
+                        tracing::warn!(?state, "robot.relax: torque state unconfirmed");
+                        bringup = Bringup::TorqueUnknown;
+                        hold = coast.known_positions(hold);
                     }
                 }
-                Err(e) => {
-                    tracing::warn!(error = %e, "cannot cut torque; the robot is still powered")
-                }
-            },
+            }
             None => {}
         }
 
@@ -3742,7 +3780,10 @@ async fn control_loop<T: RobotIo>(
         let loop_gates = controller_host::LoopGates {
             ready: bringup == Bringup::Ready,
             torque_on: safety.confirmed_torque() == Some(true),
-            torque_unknown: bringup == Bringup::TorqueUnknown,
+            // Derived from the hardware readback, not the bringup state machine: a partial
+            // torque-off that leaves one servo stiff must never be reported as limp or
+            // ready just because the ramp bookkeeping still says `Ready`.
+            torque_unknown: safety.confirmed_torque().is_none(),
             powered_off,
             in_limp_fall,
             imu_warm,
@@ -3816,7 +3857,7 @@ async fn control_loop<T: RobotIo>(
         let shm_gates = controller_host::LoopGates {
             ready: bringup == Bringup::Ready,
             torque_on: safety.confirmed_torque() == Some(true),
-            torque_unknown: bringup == Bringup::TorqueUnknown,
+            torque_unknown: safety.confirmed_torque().is_none(),
             ..loop_gates
         };
         let prior_outcome = command_outcome;
@@ -6872,6 +6913,7 @@ mod tests {
         }
         fn feetech_control_status(&self) -> Option<duck_control::feetech::FeetechControlStatus> {
             Some(duck_control::feetech::FeetechControlStatus {
+                restore_pending: false,
                 all_joints_fresh: self.inner.reads > self.incomplete_reads,
                 joints_held: self.inner.reads <= self.incomplete_reads,
                 imu_ready: self.decoder.ready(),
@@ -11791,7 +11833,7 @@ mod controller_wiring_tests {
     use super::*;
     use duck_control::controller::{Command as CtrlCommand, Controller as CtrlTrait, Gains, Mode as CtrlMode, State as CtrlState};
 
-    struct SharedIo(Arc<std::sync::Mutex<FakeIo>>, Arc<AtomicBool>, Arc<std::sync::Mutex<Vec<(Instant, [f64; NUM_JOINTS])>>>);
+    struct SharedIo<T: RobotIo>(Arc<std::sync::Mutex<T>>, Arc<AtomicBool>, Arc<std::sync::Mutex<Vec<(Instant, [f64; NUM_JOINTS])>>>);
 
     /// Test-only read-only view of robotd's published state slot, performing the same
     /// seqlock read `duckctrl.StateReader` does — what a lockstep client actually sees.
@@ -11851,7 +11893,7 @@ mod controller_wiring_tests {
         }
     }
 
-    impl RobotIo for SharedIo {
+    impl<T: RobotIo> RobotIo for SharedIo<T> {
         fn read(&mut self) -> duck_control::io::Result<duck_control::Sensors> {
             self.0.lock().unwrap().read()
         }
@@ -11884,6 +11926,49 @@ mod controller_wiring_tests {
         }
         fn imu_ready(&self) -> bool {
             self.0.lock().unwrap().imu_ready()
+        }
+    }
+
+    /// Models a partial bus: the torque-off broadcast reaches no servo, so nothing is
+    /// confirmed and `Safety::confirmed_torque()` becomes `None` while the ramp
+    /// bookkeeping still believes the robot is ready.
+    struct TorqueOffFailIo {
+        inner: FakeIo,
+        fail: Arc<AtomicBool>,
+    }
+    impl RobotIo for TorqueOffFailIo {
+        fn read(&mut self) -> duck_control::io::Result<duck_control::Sensors> {
+            self.inner.read()
+        }
+        fn write(&mut self, targets: &duck_control::io::JointTargets) -> duck_control::io::Result<()> {
+            self.inner.write(targets)
+        }
+        fn set_gain(&mut self, kp: u16) -> duck_control::io::Result<()> {
+            self.inner.set_gain(kp)
+        }
+        fn set_torque(&mut self, on: bool) -> duck_control::io::Result<()> {
+            if !on && self.fail.load(Ordering::SeqCst) {
+                return Err(duck_control::io::IoError::Simulated);
+            }
+            self.inner.set_torque(on)
+        }
+        fn read_joint_gains(&mut self) -> duck_control::io::Result<[Gains; NUM_JOINTS]> {
+            self.inner.read_joint_gains()
+        }
+        fn set_joint_gains(&mut self, gains: &[Gains; NUM_JOINTS]) -> duck_control::io::Result<()> {
+            self.inner.set_joint_gains(gains)
+        }
+        fn restore_joint_gains(&mut self) -> duck_control::io::Result<()> {
+            self.inner.restore_joint_gains()
+        }
+        fn reboot(&mut self, id: u8) -> duck_control::io::Result<()> {
+            self.inner.reboot(id)
+        }
+        fn slow_sensors(&mut self) -> duck_control::io::Result<duck_control::SlowSensors> {
+            self.inner.slow_sensors()
+        }
+        fn imu_ready(&self) -> bool {
+            self.inner.imu_ready()
         }
     }
 
@@ -12685,6 +12770,98 @@ mod controller_wiring_tests {
             );
             assert_eq!(guard.last_joint_gains.unwrap()[0].kp, 11);
         }
+
+        state.shutdown.store(true, Ordering::Relaxed);
+        handle.await.unwrap();
+    }
+
+
+
+    /// `robot.relax` whose torque-off is not confirmed must cancel the ramp and publish
+    /// unknown torque rather than finishing HOME to `Ready` with a servo still stiff, and
+    /// the next `robot.init` must energise the robot instead of ramping with every write
+    /// suppressed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn relax_with_unconfirmed_torque_reports_unknown_and_init_re_enables() {
+        let mut params = Params::default();
+        params.policy.enabled = false;
+        params.audio.enabled = false;
+        let state = Arc::new(RobotState::new(
+            &params,
+            Path::new("/test/robotd.toml"),
+            false,
+            false,
+        ));
+        let intents = Arc::new(Intents::new());
+        let fail = Arc::new(AtomicBool::new(false));
+        let io = Arc::new(std::sync::Mutex::new(TorqueOffFailIo {
+            inner: FakeIo::at(DEFAULT_POSITION),
+            fail: Arc::clone(&fail),
+        }));
+        let handle = tokio::spawn(control_loop(
+            SharedIo(
+                Arc::clone(&io),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(std::sync::Mutex::new(Vec::new())),
+            ),
+            Arc::clone(&state),
+            Arc::clone(&intents),
+            params,
+            PathBuf::from("/nonexistent/robotd.toml"),
+            Duration::from_millis(10),
+            Arc::new(|| {}),
+        ));
+
+        intents.request_init();
+        let deadline = Instant::now() + HOME_RAMP + Duration::from_secs(2);
+        while !state.homed.load(Ordering::Relaxed) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(state.homed.load(Ordering::Relaxed));
+
+        let layout = state.controller_plane.layout();
+        let probe = StateProbe::open(&layout.state_path);
+        assert_ne!(probe.read().flags & shm::STATE_FLAG_TORQUE_ON, 0);
+
+        // The bus drops: the torque-off is not confirmed.
+        fail.store(true, Ordering::SeqCst);
+        intents.request_relax();
+        tokio::time::sleep(HOME_RAMP + Duration::from_millis(400)).await;
+        let frame = probe.read();
+        assert!(
+            frame.flags & shm::STATE_FLAG_TORQUE_UNKNOWN != 0,
+            "unconfirmed torque-off must be published as unknown: flags {:#x}",
+            frame.flags
+        );
+        assert_eq!(frame.active_mode, 5 /* mode_to_u8(Mode::Unknown) */);
+        assert!(
+            frame.flags & shm::STATE_FLAG_READY == 0,
+            "a ramp may not finish to Ready while torque is unconfirmed"
+        );
+        assert!(!state.homed.load(Ordering::Relaxed));
+
+        // `robot.init` is the recovery: it must re-enable torque, not ramp behind a
+        // suppressed write path for two seconds.
+        fail.store(false, Ordering::SeqCst);
+        intents.request_init();
+        let deadline = Instant::now() + HOME_RAMP + Duration::from_secs(2);
+        while !state.homed.load(Ordering::Relaxed) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            state.homed.load(Ordering::Relaxed),
+            "robot.init from unconfirmed torque never brought the robot up"
+        );
+        let frame = probe.read();
+        assert_ne!(frame.flags & shm::STATE_FLAG_TORQUE_ON, 0);
+        assert_eq!(frame.flags & shm::STATE_FLAG_TORQUE_UNKNOWN, 0);
+        let guard = io.lock().unwrap();
+        assert_eq!(guard.inner.torque, Some(true));
+        assert!(
+            guard.inner.torque_writes >= 2,
+            "init must issue a real torque-on write, not only ramp"
+        );
+        drop(guard);
 
         state.shutdown.store(true, Ordering::Relaxed);
         handle.await.unwrap();

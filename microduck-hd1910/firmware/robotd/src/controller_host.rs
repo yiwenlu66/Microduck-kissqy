@@ -1280,7 +1280,9 @@ impl ControllerHost {
                     if outcome.limp_requested {
                         gates.ready = false;
                         gates.torque_on = safety.confirmed_torque() == Some(true);
-                        gates.torque_unknown = !outcome.torque_cut;
+                        // Unconfirmed torque, not the disarm call's return, is what makes the
+                        // published mode unknown; a confirmed cut is never reported as unknown.
+                        gates.torque_unknown = safety.confirmed_torque().is_none();
                     }
                     // The RPC failure path reads this status to form its reply.
                     // Publish the result before waking that RPC task.
@@ -1529,9 +1531,9 @@ impl ControllerHost {
             ModeRequest::Limp => {
                 // Clear the same policy enable intent as robot.relax, even on a bus error.
                 intents.begin_relax_now();
-                safety.set_torque(false)
-                    .map_err(|e| format!("failed to disable torque: {e}"))?;
-                *torque_cut = true;
+                // Drop custom authority *before* touching torque: a failed disarm must not
+                // leave the old controller stepping a robot that is being disarmed, not even
+                // for the one tick before `!gates.ready` would preempt it.
                 self.manager.limp();
                 self.external_bus.lock().unwrap().invalidate_all();
                 plane.bump_generation();
@@ -1546,12 +1548,32 @@ impl ControllerHost {
                 self.needs_gain_restore = false;
                 safety.reset_custom_slew(None);
                 self.last_error = None;
-                Ok(ModeStatus {
-                    mode: Mode::Limp,
-                    custom_active: false,
-                    owned_mask: 0,
-                    last_error: None,
-                })
+                let disarm = safety.set_torque(false).err().map(|e| e.to_string());
+                // The readback, not the call's own result, decides what may be claimed:
+                // after a successful torque-off a lost register-48 restoration is still a
+                // limp robot, and reporting it as unknown would hide that from the operator.
+                if safety.confirmed_torque() == Some(false) {
+                    if let Some(e) = disarm {
+                        tracing::warn!(
+                            error = %e,
+                            "torque off confirmed, but leaving custom mode did not finish cleanly"
+                        );
+                        self.last_error =
+                            Some(format!("torque off confirmed; disarm reported: {e}"));
+                    }
+                    *torque_cut = true;
+                    Ok(ModeStatus {
+                        mode: Mode::Limp,
+                        custom_active: false,
+                        owned_mask: 0,
+                        last_error: self.last_error.clone(),
+                    })
+                } else {
+                    Err(match disarm {
+                        Some(e) => format!("failed to disable torque: {e}"),
+                        None => "failed to disable torque: state unconfirmed".to_owned(),
+                    })
+                }
             }
             ModeRequest::BuiltinPolicy => {
                 self.exit_to_builtin(safety, plane);

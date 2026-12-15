@@ -19,6 +19,7 @@ from .shm import (
     STATE_FLAG_READY,
     STATE_FLAG_SENSORS_FRESH,
     STATE_FLAG_TORQUE_ON,
+    STATE_FLAG_TORQUE_UNKNOWN,
     STATE_REGION_SIZE,
     Gains,
     StateSnapshot,
@@ -45,6 +46,7 @@ __all__ = [
     "STATE_FLAG_READY",
     "STATE_FLAG_SENSORS_FRESH",
     "STATE_FLAG_TORQUE_ON",
+    "STATE_FLAG_TORQUE_UNKNOWN",
     "STATE_REGION_SIZE",
     "StateSnapshot",
 ]

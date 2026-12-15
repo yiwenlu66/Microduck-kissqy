@@ -1078,6 +1078,7 @@ pub(crate) mod tests {
             }
             fn feetech_control_status(&self) -> Option<feetech::FeetechControlStatus> {
                 Some(feetech::FeetechControlStatus {
+                    restore_pending: false,
                     all_joints_fresh: true,
                     imu_mount_verified: true,
                     imu_ready: true,
