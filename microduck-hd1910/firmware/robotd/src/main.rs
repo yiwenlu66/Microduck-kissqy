@@ -5161,7 +5161,32 @@ async fn handle_controller_rpc(
                         sync_mode,
                     })
                 }
-                "plugin" => Err("plugin mode requires Phase 4 loader wiring".to_owned()),
+                "plugin" => match parsed.plugin_path.as_deref() {
+                    Some(path_str) if !path_str.is_empty() => {
+                        let path = PathBuf::from(path_str);
+                        let budget = match parsed.plugin_budget_us {
+                            Some(0) => None,
+                            Some(us) => Some(Duration::from_micros(us)),
+                            None => Some(Duration::from_millis(5)),
+                        };
+                        match tokio::task::spawn_blocking(move || {
+                            // SAFETY: Caller explicitly requested loading this trusted native plugin.
+                            unsafe { duck_control::plugin::Plugin::load(&path, budget) }
+                        })
+                        .await
+                        {
+                            Ok(Ok(plugin)) => Ok(controller_host::ModeRequest::Custom {
+                                mode: duck_control::controller::Mode::Plugin,
+                                controller: Box::new(plugin),
+                                owned_mask: controller_host::ALL_JOINTS_MASK,
+                                max_step_rad: parsed.max_step_rad,
+                            }),
+                            Ok(Err(e)) => Err(format!("plugin load failed: {e}")),
+                            Err(e) => Err(format!("plugin loader task failed: {e}")),
+                        }
+                    }
+                    _ => Err("plugin mode requires a non-empty plugin_path".to_owned()),
+                },
                 other => Err(format!(
                     "unknown controller mode {other:?}; expected limp, hold, builtin-policy, plugin, or external"
                 )),

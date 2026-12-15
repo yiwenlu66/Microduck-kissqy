@@ -1340,6 +1340,9 @@ impl ControllerHost {
                         Manager::new(safety.custom_max_step_rad()).map_err(|e| e.to_owned())?;
                 }
                 let state = self.prepare_custom_handoff(safety, sensors, gates)?;
+                if mode == Mode::Plugin {
+                    self.external_bus.lock().unwrap().invalidate_all();
+                }
                 self.manager.select(mode, controller, &state)?;
                 safety.reset_custom_slew(Some(state.sensors.positions));
                 self.custom_active = true;
