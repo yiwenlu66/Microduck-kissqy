@@ -1,0 +1,718 @@
+#!/usr/bin/env python3
+"""End-to-end integration tests for robotd's controller API + Python duckctrl client.
+
+Suites:
+  fake    : host robotd --fake --no-policy (claim, robot.state targets, lease conflict,
+            expiry->hold, relax override, plugin load & execution)
+  sim     : MuJoCo body_server + host robotd --sim (external controller holds the
+            simulated duck standing upright at HOME stiffness + clean handback)
+  feetech : native Feetech backend over tools/feetech-emu PTY (torque-off smoke,
+            real per-joint HD1910 reg 48..51 writes + readback confirmation in wire
+            transaction log, and model-P restoration on leaving custom mode)
+  all     : run fake + sim + feetech
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import select
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+TESTS_DIR = Path(__file__).resolve().parent
+PYTHON_DIR = TESTS_DIR.parent
+FW_DIR = PYTHON_DIR.parent.parent
+sys.path.insert(0, str(PYTHON_DIR))
+sys.path.insert(0, str(FW_DIR / "tools" / "feetech-emu"))
+
+from duckctrl import ALL_JOINTS_MASK, Client, NUM_JOINTS
+from duckctrl.client import RpcError
+
+
+def stop_proc(proc: subprocess.Popen[object] | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+def wait_socket(path: Path, proc: subprocess.Popen[object], timeout_s: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"process exited early with rc={proc.returncode}")
+        if path.exists():
+            return
+        time.sleep(0.05)
+    raise TimeoutError(f"socket {path} did not appear within {timeout_s}s")
+
+
+class StateSubscriber:
+    """Separate Unix socket subscribed to `robot.state` notifications."""
+
+    def __init__(self, sock_path: Path) -> None:
+        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._sock.settimeout(5.0)
+        self._sock.connect(str(sock_path))
+        self._file = self._sock.makefile("rwb", buffering=0)
+        self._file.write(
+            (json.dumps({"jsonrpc": "2.0", "id": 1, "method": "robot.subscribe", "params": {"hz": 50}}) + "\n").encode()
+        )
+        ack = json.loads(self._file.readline().decode())
+        assert ack["result"]["accepted"], ack
+
+    def next_state(self) -> dict:
+        while True:
+            ev = json.loads(self._file.readline().decode())
+            if ev.get("method") == "robot.state":
+                return ev["params"]
+
+    def await_state(self, predicate, timeout_s: float = 3.0) -> dict:
+        deadline = time.monotonic() + timeout_s
+        last = None
+        while time.monotonic() < deadline:
+            last = self.next_state()
+            if predicate(last):
+                return last
+        raise AssertionError(f"robot.state predicate never satisfied; last={last}")
+
+    def close(self) -> None:
+        self._file.close()
+        self._sock.close()
+
+
+def run_fake_suite(robotd_bin: Path) -> None:
+    tmpdir = Path(tempfile.mkdtemp(prefix="duck-int-fake-"))
+    proc = None
+    sub = None
+    try:
+        sock = tmpdir / "robotd.sock"
+        log = (tmpdir / "robotd.log").open("w")
+        proc = subprocess.Popen(
+            [str(robotd_bin), "--fake", "--no-policy", "--socket", str(sock)],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+        wait_socket(sock, proc)
+
+        # Build both example plugins into tmpdir.
+        hold_so = tmpdir / "hold_plugin.so"
+        sine_so = tmpdir / "rust_sine_plugin.so"
+        subprocess.run(
+            [
+                "cc",
+                "-shared",
+                "-fPIC",
+                "-O2",
+                "-I",
+                str(FW_DIR / "duck-control" / "include"),
+                str(FW_DIR / "clients" / "examples" / "hold_plugin.c"),
+                "-o",
+                str(hold_so),
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [
+                "rustc",
+                "--edition=2024",
+                "--crate-type=cdylib",
+                "-O",
+                str(FW_DIR / "clients" / "rust-sine-plugin" / "src" / "lib.rs"),
+                "-o",
+                str(sine_so),
+            ],
+            check=True,
+        )
+
+        sub = StateSubscriber(sock)
+        with Client(str(sock)) as c1, Client(str(sock)) as c2:
+            hello = c1.hello()
+            assert hello["api_version"] == 43
+            layout = c1.layout()
+            assert layout["abi_version"] == 1
+            assert layout["state_size"] == 768 and layout["cmd_size"] == 320
+            c1.open_state()
+
+            # Torque-off: SHM state streams, but setMode(external) is refused.
+            snap = c1.wait_next_tick(0)
+            assert not snap.ready and not snap.torque_on
+            refused = c1.set_mode("external")
+            assert not refused["accepted"], refused
+
+            # Bring up via robot.init -> Ready.
+            assert c1.init()["accepted"]
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                snap = c1.read_state()
+                if snap and snap.ready:
+                    break
+                time.sleep(0.05)
+            assert snap and snap.ready
+
+            # Claim joints 0 and 5 (mask = 0b100001) on c1.
+            lease1 = c1.claim(mask=0b100001, ttl_ticks=18, max_age_ticks=3, sync_mode="latest")
+            # Overlapping claim on c2 must be DENIED.
+            try:
+                c2.claim(mask=0b1, ttl_ticks=20)
+                raise AssertionError("overlapping claim should have been denied")
+            except RpcError as exc:
+                assert "claimed" in str(exc) or "refused" in str(exc)
+            # Disjoint claim on c2 (joint 1) must succeed!
+            lease2 = c2.claim(mask=0b10, ttl_ticks=40, max_age_ticks=5)
+            lease2.release()
+
+            # Enter external mode and drive joint 0 -> +0.35, joint 5 -> -0.25.
+            res = c1.set_mode("external", max_step_rad=0.2)
+            assert res["accepted"] and res["mode"] == "external", res
+            target = list(snap.positions_rad)
+            target[0] = 0.35
+            target[5] = -0.25
+            for _ in range(10):
+                lease1.write(target, kp=12, kd=2, torque_limit=850)
+                time.sleep(0.02)
+
+            st = sub.await_state(
+                lambda s: s["policy"] == "external"
+                and abs(s["targets"][0] - 0.35) < 1e-4
+                and abs(s["targets"][5] + 0.25) < 1e-4
+            )
+            assert abs(st["targets"][0] - 0.35) < 1e-4
+            assert abs(st["targets"][5] + 0.25) < 1e-4
+
+            # Let lease1 expire (18 ticks = ~0.36s); writes after expiry must be ignored,
+            # and joint 0 stays held at measured pose 0.35.
+            time.sleep(0.55)
+            target_after = list(target)
+            target_after[0] = -0.6
+            lease1.write(target_after, kp=15)
+            time.sleep(0.12)
+            st_held = sub.await_state(lambda s: s["policy"] == "external")
+            assert abs(st_held["targets"][0] - 0.35) < 1e-4, (
+                f"expected expired lease to hold 0.35, got {st_held['targets'][0]}"
+            )
+            lease1.close()
+
+            # Run native C + Rust plugins via RPC.
+            r = c1.set_mode("plugin", plugin_path=str(hold_so))
+            assert r["accepted"] and r["mode"] == "plugin", r
+            r = c1.set_mode("plugin", plugin_path=str(sine_so))
+            assert r["accepted"] and r["mode"] == "plugin", r
+            # Drain any older buffered robot.state frames until plugin frames arrive.
+            first_plugin = sub.await_state(lambda s: s["policy"] == "plugin", timeout_s=2.0)
+            vals = [first_plugin["targets"][0]]
+            for _ in range(30):
+                s_ev = sub.next_state()
+                if s_ev["policy"] == "plugin":
+                    vals.append(s_ev["targets"][0])
+            assert max(vals) - min(vals) > 0.015, f"plugin sine span too small: {vals[:5]}"
+
+            # robot.relax overrides custom mode immediately -> limp.
+            assert c1.relax()["accepted"]
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                s_shm = c1.read_state()
+                if s_shm and s_shm.mode_name == "limp" and not s_shm.torque_on:
+                    break
+                time.sleep(0.02)
+            assert s_shm and s_shm.mode_name == "limp" and not s_shm.torque_on
+
+        print("OK fake suite: claim/conflict/robot.state/expiry->hold/plugins/relax-override")
+    finally:
+        if sub is not None:
+            sub.close()
+        stop_proc(proc)
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def run_sim_suite(robotd_bin: Path, ort_path: Path, sim_python: Path, rl_dir: Path) -> None:
+    tmpdir = Path(tempfile.mkdtemp(prefix="duck-int-sim-"))
+    body_proc = None
+    robot_proc = None
+    sub = None
+    try:
+        # Pick an ephemeral free TCP port.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+
+        policies = FW_DIR / "policies"
+        params_path = tmpdir / "robotd.toml"
+        params_path.write_text(
+            f"""[policy]
+enabled = true
+walk = "{policies / 'walk' / 'policy.onnx'}"
+stand = "{policies / 'stand' / 'policy.onnx'}"
+sitstand = "{policies / 'sitstand' / 'policy.onnx'}"
+ground_pick = "{policies / 'ground_pick' / 'policy.onnx'}"
+kick_left = "{policies / 'kick_left' / 'policy.onnx'}"
+kick_right = "none"
+roulade = "{policies / 'roulade' / 'policy.onnx'}"
+
+[audio]
+enabled = false
+device = "default"
+"""
+        )
+
+        body_env = {**os.environ, "PYTHONPATH": str(rl_dir / "src")}
+        body_log = (tmpdir / "body.log").open("w")
+        body_proc = subprocess.Popen(
+            [
+                str(sim_python),
+                "-m",
+                "mjlab_microduck.sim.body_server",
+                "--port",
+                str(port),
+                "--ducks",
+                "1",
+                "--keyframe",
+                "SIT",
+                "--headless",
+            ],
+            env=body_env,
+            stdout=body_log,
+            stderr=subprocess.STDOUT,
+        )
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", port), 0.2):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            raise TimeoutError("MuJoCo body_server did not bind TCP port")
+
+        sock = tmpdir / "duck.sock"
+        robot_log = (tmpdir / "robotd.log").open("w")
+        robot_env = {
+            **os.environ,
+            "DUCK_RUNTIME_DIR": str(tmpdir),
+            "ORT_DYLIB_PATH": str(ort_path),
+            "RUST_LOG": "info",
+        }
+        robot_proc = subprocess.Popen(
+            [
+                str(robotd_bin),
+                "--sim",
+                f"127.0.0.1:{port}",
+                "--params",
+                str(params_path),
+                "--socket",
+                str(sock),
+            ],
+            env=robot_env,
+            stdout=robot_log,
+            stderr=subprocess.STDOUT,
+        )
+        wait_socket(sock, robot_proc)
+
+        sub = StateSubscriber(sock)
+        with Client(str(sock)) as client:
+            client.hello()
+            for _ in range(60):
+                h = client.health()
+                if h["healthy"] and h["control_loop"]["ticks"] > 2:
+                    break
+                time.sleep(0.05)
+            assert h["healthy"], h
+
+            # Stand up from SIT via sitstand -> stand policy and wait until steadily upright
+            # (after the initial ~2.5s rise/settle transient: 25 consecutive ticks with grav_z < -0.97).
+            # Average the equilibrium targets over the steady window to preserve static gravity
+            # compensation while cancelling per-tick RL micro-impulses.
+            assert client.enable(True)["accepted"]
+            enable_t0 = time.monotonic()
+            transitions = []
+            steady_targets: list[list[float]] = []
+            deadline = enable_t0 + 10.0
+            while time.monotonic() < deadline:
+                ev = sub.next_state()
+                pol = ev["policy"]
+                if not transitions or transitions[-1] != pol:
+                    transitions.append(pol)
+                grav_z = ev["safety"]["gravity"][2]
+                if (
+                    time.monotonic() - enable_t0 >= 2.8
+                    and pol in ("stand", "walk")
+                    and not ev["safety"]["fallen"]
+                    and grav_z < -0.97
+                ):
+                    steady_targets.append(list(ev["targets"]))
+                    if len(steady_targets) >= 25:
+                        break
+                else:
+                    steady_targets.clear()
+            assert len(steady_targets) >= 25, f"sim never stabilized upright; transitions={transitions}"
+            client.open_state()
+            snap = client.wait_next_tick(0)
+            assert snap.ready and not snap.fallen and snap.gravity[2] < -0.9, (
+                f"transitions={transitions} log={(tmpdir / 'robotd.log').read_text()[-600:]} snap={snap}"
+            )
+
+            # Claim all 15 joints, switch to external mode, and run a lightweight 50 Hz
+            # closed-loop balance controller over SHM (captured standing pose + hip_pitch/ankle
+            # pitch trim at HOME stiffness, plus a gentle head nod on neck_pitch joint 5).
+            hold_pose = list(snap.positions_rad)
+            with client.claim(ALL_JOINTS_MASK, ttl_ticks=60, max_age_ticks=5, sync_mode="latest") as lease:
+                res = client.set_mode("external", max_step_rad=0.15)
+                assert res["accepted"] and res["mode"] == "external", res
+                snap = client.wait_next_tick(snap.tick)
+                kp = [max(1, k) for k in snap.confirmed_kp]
+                kd = list(snap.confirmed_kd)
+                tl = [max(200, t) for t in snap.confirmed_torque_limit]
+
+                t0 = time.monotonic()
+                last_renew = t0
+                last_tick = snap.tick
+                min_grav_z = 0.0
+                max_grav_z = -2.0
+                ticks_held = 0
+                while time.monotonic() - t0 < 2.0:
+                    snap = client.wait_next_tick(last_tick, timeout_s=0.3)
+                    last_tick = snap.tick
+                    assert not snap.fallen, f"sim duck fell under external controller: grav={snap.gravity}"
+                    min_grav_z = min(min_grav_z, snap.gravity[2])
+                    max_grav_z = max(max_grav_z, snap.gravity[2])
+                    u = max(-0.8, min(0.8, 1.8 * snap.gravity[0] + 0.10 * snap.gyro_rad_s[1]))
+                    cmd = list(hold_pose)
+                    cmd[2] = hold_pose[2] + u
+                    cmd[12] = hold_pose[12] - u
+                    cmd[4] = hold_pose[4] + u
+                    cmd[14] = hold_pose[14] - u
+                    cmd[5] = hold_pose[5] + 0.06 * math.sin(2.0 * math.pi * 0.5 * (time.monotonic() - t0))
+                    lease.write(cmd, kp=kp, kd=kd, torque_limit=tl)
+                    ticks_held += 1
+                    if time.monotonic() - last_renew >= 0.4:
+                        lease.renew(60)
+                        last_renew = time.monotonic()
+
+                assert ticks_held >= 50, f"expected >=50 ticks in 2s, got {ticks_held}"
+                assert max_grav_z < -0.85, f"duck tilted too far: max_grav_z={max_grav_z:.3f}"
+
+                # Confirm robot.state shows external policy and upright gravity.
+                ev = sub.await_state(lambda s: s["policy"] == "external", timeout_s=2.0)
+                assert not ev["safety"]["fallen"]
+
+                # Return cleanly to builtin-policy.
+                back = client.set_mode("builtin-policy")
+                assert back["accepted"] and back["mode"] == "builtin-policy", back
+
+            ev_back = sub.await_state(lambda s: s["policy"] != "external", timeout_s=2.0)
+            assert not ev_back["safety"]["fallen"]
+            print(
+                f"OK sim suite: external held sim duck upright for {ticks_held} ticks "
+                f"(grav_z in [{min_grav_z:.3f}, {max_grav_z:.3f}], fallen=false)"
+            )
+    finally:
+        if sub is not None:
+            sub.close()
+        stop_proc(robot_proc)
+        stop_proc(body_proc)
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def run_feetech_suite(robotd_bin: Path, ort_path: Path) -> None:
+    from feetech_emu import control_request
+
+    # Keep directory path short (<100 chars for AF_UNIX sockets).
+    tmpdir = Path(tempfile.mkdtemp(prefix="ftctrl-", dir="/tmp"))
+    emu_proc = None
+    robot_proc = None
+    sub = None
+    try:
+        port = tmpdir / "tty"
+        control = tmpdir / "ctl.sock"
+        sock = tmpdir / "robotd.sock"
+        wire_log = tmpdir / "transactions.jsonl"
+        calibration = FW_DIR / "tools" / "feetech-emu" / "calibration.toml"
+        policies = FW_DIR / "policies"
+
+        params_path = tmpdir / "robotd.toml"
+        params_path.write_text(
+            f"""[bus]
+protocol = "feetech"
+port = "/dev/ttyS2"
+imu_protocol = "auto"
+feetech_calibration = "{calibration}"
+
+[control]
+hz = 50
+
+[policy]
+custom_only = true
+enabled = true
+mode = "walk"
+walk = "{policies / 'walk' / 'policy.onnx'}"
+sitstand = "{policies / 'sitstand' / 'policy.onnx'}"
+stand = "none"
+ground_pick = "{policies / 'ground_pick' / 'policy.onnx'}"
+kick_left = "{policies / 'kick_left' / 'policy.onnx'}"
+kick_right = "none"
+roulade = "{policies / 'roulade' / 'policy.onnx'}"
+gain = 5
+action_scale = 0.7
+standing_action_scale = 1.0
+ground_pick_period = 4.0
+ground_pick_action_scale = 1.0
+ground_pick_gain_ratio = 1.0
+
+[safety]
+limp_fall = false
+battery_empty_shutdown = false
+
+[audio]
+enabled = false
+device = "default"
+"""
+        )
+
+        emu_log = (tmpdir / "emu.log").open("w")
+        emu_proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(FW_DIR / "tools" / "feetech-emu" / "feetech_emu.py"),
+                "serve",
+                "--link",
+                str(port),
+                "--control",
+                str(control),
+                "--log",
+                str(wire_log),
+                "--calibration",
+                str(calibration),
+                "--byte-us",
+                "0",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=emu_log,
+            text=True,
+        )
+        assert select.select([emu_proc.stdout], [], [], 5)[0], "feetech_emu startup timeout"
+        ready = json.loads(emu_proc.stdout.readline())
+        assert "port" in ready, ready
+
+        robot_log = (tmpdir / "robotd.log").open("w")
+        env = {
+            **os.environ,
+            "MICRODUCK_ALLOW_PORT_OVERRIDE": "1",
+            "ORT_DYLIB_PATH": str(ort_path),
+            "RUST_LOG": "info",
+        }
+        robot_proc = subprocess.Popen(
+            [
+                str(robotd_bin),
+                "--params",
+                str(params_path),
+                "--port",
+                str(port),
+                "--socket",
+                str(sock),
+            ],
+            env=env,
+            stdout=robot_log,
+            stderr=subprocess.STDOUT,
+        )
+        wait_socket(sock, robot_proc, timeout_s=15.0)
+
+        def ctl(cmd: dict) -> dict:
+            res = control_request(control, cmd)
+            assert "error" not in res, res
+            return res
+
+        with Client(str(sock)) as client:
+            client.hello()
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                h = client.health()
+                if (
+                    h["healthy"]
+                    and h["imu"]["ready"]
+                    and h["bus"]["consecutive_errors"] == 0
+                    and h["control_loop"]["ticks"] > 2
+                ):
+                    break
+                time.sleep(0.05)
+            assert h["healthy"] and h["imu"]["ready"], h
+
+            # Torque-off smoke: SHM reads real emulated joint angles, custom mode refused.
+            ctl({"op": "position", "id": 20, "rad": 0.12})
+            client.open_state()
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                snap = client.read_state()
+                if snap and abs(snap.positions_rad[0] - 0.12) < 0.003:
+                    break
+                time.sleep(0.02)
+            assert snap and abs(snap.positions_rad[0] - 0.12) < 0.003, snap
+            assert not snap.ready and not snap.torque_on
+            assert not client.set_mode("external")["accepted"]
+
+            # Arm via robot.init -> HOME ramp completes (~2s) -> Ready with model P=5, D=0, limit=1000.
+            assert client.init()["accepted"]
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                snap = client.read_state()
+                if snap and snap.ready:
+                    break
+                time.sleep(0.05)
+            assert snap and snap.ready
+            st_armed = ctl({"op": "status"})
+            assert all(
+                s["torque"] == 1 and s["p"] == 5 and s["d"] == 0 and s["limit"] == 1000
+                for s in st_armed["servos"]
+            ), st_armed
+
+            # Claim all joints, enter external mode, and write custom gains on ONLY
+            # joint 0 (ID 20: kp=12, kd=4, limit=800) and joint 2 (ID 22: kp=9, kd=2, limit=750).
+            custom_start_ns = time.monotonic_ns()
+            with client.claim(ALL_JOINTS_MASK, ttl_ticks=80, max_age_ticks=5) as lease:
+                res = client.set_mode("external", max_step_rad=0.15)
+                assert res["accepted"] and res["mode"] == "external", res
+                snap = client.wait_next_tick(snap.tick)
+                assert snap.confirmed_kp[0] == 5 and snap.confirmed_kd[0] == 0
+
+                target = list(snap.positions_rad)
+                target[0] += 0.12
+                kp = [5] * NUM_JOINTS
+                kd = [0] * NUM_JOINTS
+                tl = [1000] * NUM_JOINTS
+                kp[0], kd[0], tl[0] = 12, 4, 800
+                kp[2], kd[2], tl[2] = 9, 2, 750
+
+                for _ in range(15):
+                    lease.write(target, kp=kp, kd=kd, torque_limit=tl)
+                    time.sleep(0.02)
+
+                # Verify real emulator register state on all 15 servos!
+                st_custom = ctl({"op": "status"})
+                by_id = {s["id"]: s for s in st_custom["servos"]}
+                assert (by_id[20]["p"], by_id[20]["d"], by_id[20]["limit"]) == (12, 4, 800), by_id[20]
+                assert (by_id[22]["p"], by_id[22]["d"], by_id[22]["limit"]) == (9, 2, 750), by_id[22]
+                for sid, servo in by_id.items():
+                    if sid not in (20, 22):
+                        assert (servo["p"], servo["d"], servo["limit"]) == (5, 0, 1000), servo
+
+                # Verify joint 0 actually moved to the new target on the emulated servo!
+                snap2 = client.wait_next_tick(snap.tick + 5)
+                assert abs(snap2.positions_rad[0] - target[0]) < 0.015, (
+                    snap2.positions_rad[0],
+                    target[0],
+                )
+
+                # Leave custom mode -> must restore model P=5, D=0, limit=1000 on all servos!
+                back = client.set_mode("builtin-policy")
+                assert back["accepted"] and back["mode"] == "builtin-policy", back
+
+            # Verify emulator registers restored to model P=5, D=0, limit=1000!
+            st_restored = ctl({"op": "status"})
+            assert all(
+                s["torque"] == 1 and s["p"] == 5 and s["d"] == 0 and s["limit"] == 1000
+                for s in st_restored["servos"]
+            ), st_restored
+
+        # Stop daemon + emulator and inspect the wire-level transaction log!
+        stop_proc(robot_proc)
+        robot_proc = None
+        stop_proc(emu_proc)
+        emu_proc = None
+
+        events = [json.loads(line) for line in wire_log.read_text().splitlines() if line.strip()]
+        reqs = [e for e in events if e.get("event") == "request" and e.get("monotonic_ns", 0) >= custom_start_ns]
+
+        # 1. Handoff readback: SYNC_READ address=48 length=4 across all 15 servos.
+        gain_reads = [
+            (idx, e)
+            for idx, e in enumerate(reqs)
+            if e.get("instruction") == "SYNC_READ" and e.get("address") == 48 and e.get("length") == 4
+        ]
+        gain_writes = [
+            (idx, e)
+            for idx, e in enumerate(reqs)
+            if e.get("instruction") == "SYNC_WRITE" and e.get("address") == 48 and e.get("length") == 4
+        ]
+        assert len(gain_reads) >= 3, f"expected >=3 reg 48..51 SYNC_READs (handoff+custom+restore), got {len(gain_reads)}"
+        assert len(gain_writes) >= 2, f"expected >=2 reg 48..51 SYNC_WRITEs (custom+restore), got {len(gain_writes)}"
+
+        # 2. Custom gain SYNC_WRITE wrote ONLY changed rows (IDs 20 and 22) with exact bytes [lo, hi, kp, kd].
+        custom_write_idx, custom_write = gain_writes[0]
+        rows = {w["id"]: w["data"] for w in custom_write["writes"]}
+        assert set(rows.keys()) == {20, 22}, f"expected only changed IDs 20,22; got {rows}"
+        assert rows[20] == [800 & 0xFF, 800 >> 8, 12, 4], rows[20]
+        assert rows[22] == [750 & 0xFF, 750 >> 8, 9, 2], rows[22]
+        # Followed by readback confirmation SYNC_READ address=48 length=4!
+        assert any(idx > custom_write_idx for idx, _ in gain_reads), "missing readback after custom gain write"
+
+        # 3. Restore gain SYNC_WRITE restored model P=5, D=0, limit=1000 on IDs 20 and 22 + readback!
+        restore_write_idx, restore_write = gain_writes[-1]
+        rrows = {w["id"]: w["data"] for w in restore_write["writes"]}
+        assert set(rrows.keys()) == {20, 22}, f"expected restore of IDs 20,22; got {rrows}"
+        assert rrows[20] == [1000 & 0xFF, 1000 >> 8, 5, 0], rrows[20]
+        assert rrows[22] == [1000 & 0xFF, 1000 >> 8, 5, 0], rrows[22]
+        assert any(idx > restore_write_idx for idx, _ in gain_reads), "missing readback after restore gain write"
+
+        print(
+            f"OK feetech wire-emu suite: {len(gain_writes)} reg48..51 SYNC_WRITEs + "
+            f"{len(gain_reads)} SYNC_READ confirmations; changed-only IDs {{20,22}} written and model P=5 restored"
+        )
+    finally:
+        if sub is not None:
+            sub.close()
+        stop_proc(robot_proc)
+        stop_proc(emu_proc)
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--suite", choices=("fake", "sim", "feetech", "all"), default="all")
+    parser.add_argument(
+        "--robotd",
+        type=Path,
+        default=Path(os.environ.get("CARGO_TARGET_DIR", str(FW_DIR / "target"))) / "debug" / "robotd",
+    )
+    parser.add_argument(
+        "--ort",
+        type=Path,
+        default=Path(
+            os.environ.get(
+                "ORT_DYLIB_PATH",
+                str(Path.home() / ".local/lib/onnxruntime-1.28.0/lib/libonnxruntime.so.1.28.0"),
+            )
+        ),
+    )
+    parser.add_argument(
+        "--sim-python",
+        type=Path,
+        default=Path.home() / ".local/share/microduck-sim-venv/bin/python",
+    )
+    parser.add_argument(
+        "--rl-dir",
+        type=Path,
+        default=Path("/home/yiwen/microduck/src/microduck_rl"),
+    )
+    args = parser.parse_args()
+
+    if args.suite in ("fake", "all"):
+        run_fake_suite(args.robotd)
+    if args.suite in ("sim", "all"):
+        run_sim_suite(args.robotd, args.ort, args.sim_python, args.rl_dir)
+    if args.suite in ("feetech", "all"):
+        run_feetech_suite(args.robotd, args.ort)
+
+
+if __name__ == "__main__":
+    main()
