@@ -31,6 +31,7 @@ mod params;
 mod process_safety;
 mod raw_codec;
 mod raw_stream;
+mod recorder;
 mod roller;
 mod selftrained_profile;
 mod service_client;
@@ -761,7 +762,7 @@ struct RobotState {
     /// [`control::Controller::busy`] already draws.
     sitting: AtomicBool,
 
-    period_us: u64,
+    period_us: AtomicU64,
     min_achieved_hz: f64,
     stall_periods: u32,
     max_consecutive_errors: u32,
@@ -844,7 +845,7 @@ impl RobotState {
             home_start: ArcSwapOption::empty(),
             enable_refusal: ArcSwapOption::empty(),
             sitting: AtomicBool::new(false),
-            period_us: params.period().as_micros() as u64,
+            period_us: AtomicU64::new(params.period().as_micros() as u64),
             min_achieved_hz: params.update_gate.min_achieved_hz,
             stall_periods: params.update_gate.stall_periods,
             max_consecutive_errors: params.update_gate.max_consecutive_errors,
@@ -961,7 +962,8 @@ impl RobotState {
         // honest answer instead of a socket that keeps saying "healthy" forever.
         let now_us = self.started.elapsed().as_micros() as u64;
         let stale_us = now_us.saturating_sub(self.last_tick_us.load(Ordering::Relaxed));
-        let stall_limit_us = self.period_us.saturating_mul(self.stall_periods as u64);
+        let period_us = self.period_us.load(Ordering::Relaxed).max(1);
+        let stall_limit_us = period_us.saturating_mul(self.stall_periods as u64);
         if stale_us > stall_limit_us {
             return unhealthy(format!("control loop stalled for {} ms", stale_us / 1000));
         }
@@ -982,7 +984,7 @@ impl RobotState {
         let hz = f64::from_bits(self.achieved_hz.load(Ordering::Relaxed));
         let now_us = self.started.elapsed().as_micros() as u64;
         proto::LoopHealth {
-            target_hz: 1_000_000.0 / self.period_us as f64,
+            target_hz: 1_000_000.0 / self.period_us.load(Ordering::Relaxed).max(1) as f64,
             // Zero is the "no window has closed yet" sentinel, not a measured rate.
             achieved_hz: (hz > 0.0).then_some(hz),
             ticks: self.ticks.load(Ordering::Relaxed),
@@ -2289,7 +2291,7 @@ async fn control_loop<T: RobotIo>(
     mut params: Params,
     // Where `[policy]` is re-read from on a reload, so adding a skill needs no restart.
     params_path: PathBuf,
-    period: Duration,
+    mut period: Duration,
     poweroff: PowerOff,
 ) {
     // Owned rather than borrowed from `params`, because neither the mode nor the slots stay
@@ -2401,7 +2403,11 @@ async fn control_loop<T: RobotIo>(
     // Command smoothing, per the prototype: `cmd += α × (target − cmd)` at the tick rate.
     // A stick snap becomes a ramp the gait can follow; the state lives here because it is
     // per-tick, which the intent slots must not be.
-    let dt = period.as_secs_f64();
+    let mut dt = period.as_secs_f64();
+    let mut policy_decim: u64 = ((1.0 / dt) / 50.0).round().max(1.0) as u64;
+    let mut policy_decim_counter: u64 = 0;
+    let mut cached_builtin_step: Option<([f64; NUM_JOINTS], u16, bool, std::borrow::Cow<'static, str>)> =
+        None;
     let cmd_alpha = params.control.cmd_alpha.clamp(0.0, 1.0);
     let head_alpha = params.control.head_alpha.clamp(0.0, 1.0);
     // Whether measured velocity and load go on the state stream. Read once: it is a startup
@@ -3746,14 +3752,28 @@ async fn control_loop<T: RobotIo>(
         if preempted {
             hold = coast.known_positions(hold);
         }
-        if controller_host.drain_requests(
+        let drain = controller_host.drain_requests(
             &mut safety,
             sensors.as_ref(),
             loop_gates,
             &state.controller_plane,
-        ) {
+        );
+        if drain.torque_cut {
             bringup = Bringup::Limp;
             was_driving = false;
+        }
+        if let Some(new_period) = drain.new_period {
+            period = new_period;
+            dt = period.as_secs_f64();
+            ticker = control_ticker(period);
+            state
+                .period_us
+                .store(period.as_micros().max(1) as u64, Ordering::Relaxed);
+            policy_decim = ((1.0 / dt) / 50.0).round().max(1.0) as u64;
+            policy_decim_counter = 0;
+            cached_builtin_step = None;
+            window_start = Instant::now();
+            window_ticks = 0;
         }
         controller_host.service_gain_restore(
             &mut safety,
@@ -3832,7 +3852,11 @@ async fn control_loop<T: RobotIo>(
             }
         }
         was_driving = driving;
-        if !driving { roller_heading.reset(); }
+        if !driving {
+            roller_heading.reset();
+            policy_decim_counter = 0;
+            cached_builtin_step = None;
+        }
 
         let scale_mult = if policy_cfg.voltage_adapt && battery_v > 0.0 {
             policy_cfg.nominal_voltage / battery_v.clamp(6.0, 9.5)
@@ -3884,30 +3908,51 @@ async fn control_loop<T: RobotIo>(
                     LimpFall::Idle => unreachable!("in_limp_fall excludes Idle"),
                 },
                 (true, Some(sensors)) => {
-                    let controller = controller.as_mut().expect("driving implies a controller");
-                    let adapted = if policy_cfg.mode == Mode::Roller {
-                        if fresh.is_some() {
-                            roller_heading.adapt(&command, &sensors.imu, tick_start)
+                    let run_inference = policy_decim <= 1
+                        || policy_decim_counter.is_multiple_of(policy_decim)
+                        || cached_builtin_step.is_none();
+                    policy_decim_counter = policy_decim_counter.wrapping_add(1);
+                    if run_inference {
+                        let controller = controller.as_mut().expect("driving implies a controller");
+                        let adapted = if policy_cfg.mode == Mode::Roller {
+                            if fresh.is_some() {
+                                roller_heading.adapt(&command, &sensors.imu, tick_start)
+                            } else {
+                                roller_heading.reset();
+                                PolicyCommand { twist: [0.0; 3], ..command }
+                            }
                         } else {
                             roller_heading.reset();
-                            PolicyCommand { twist: [0.0; 3], ..command }
+                            command
+                        };
+                        let policy_dt = dt * policy_decim as f64;
+                        let out = match controller.step(
+                            sensors,
+                            &adapted,
+                            snapshot.pose.active,
+                            policy_dt,
+                            scale_mult,
+                        ) {
+                            Ok(step) => (
+                                step.targets,
+                                step.gain,
+                                // A scripted move is motion whatever the twist says; so is walking.
+                                step.busy || command.twist_magnitude() > 0.0,
+                                step.label,
+                            ),
+                            Err(e) => {
+                                tracing::warn!(error = %e, "inference failed; holding");
+                                (hold, policy_cfg.gain, false, "held".into())
+                            }
+                        };
+                        if policy_decim > 1 {
+                            cached_builtin_step = Some(out.clone());
                         }
+                        out
                     } else {
-                        roller_heading.reset();
-                        command
-                    };
-                    match controller.step(sensors, &adapted, snapshot.pose.active, dt, scale_mult) {
-                        Ok(step) => (
-                            step.targets,
-                            step.gain,
-                            // A scripted move is motion whatever the twist says; so is walking.
-                            step.busy || command.twist_magnitude() > 0.0,
-                            step.label,
-                        ),
-                        Err(e) => {
-                            tracing::warn!(error = %e, "inference failed; holding");
-                            (hold, policy_cfg.gain, false, "held".into())
-                        }
+                        cached_builtin_step
+                            .clone()
+                            .unwrap_or_else(|| (hold, policy_cfg.gain, false, "held".into()))
                     }
                 }
                 // Ramping to the home pose. `moving` is true, because it is: the joints are travelling,
@@ -4166,6 +4211,15 @@ async fn control_loop<T: RobotIo>(
             }
         }
         last_applied_targets = targets;
+        let apply_at = proto::clock::monotonic_ns();
+        controller_host.record_tick(
+            sensors.as_ref(),
+            fresh.is_some(),
+            sensors_read_ns,
+            apply_at,
+            targets,
+            shm_gates,
+        );
 
         // These post-apply facts include the torque/clamp verdict of this tick.
         // Accounting is independent of reports and of whether anyone is connected.

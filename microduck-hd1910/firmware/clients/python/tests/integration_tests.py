@@ -219,6 +219,24 @@ def run_fake_suite(robotd_bin: Path) -> None:
                     vals.append(s_ev["targets"][0])
             assert max(vals) - min(vals) > 0.015, f"plugin sine span too small: {vals[:5]}"
 
+            # Phase 6: test configurable loop rate (100 Hz) + honest RT surfacing + binary recorder.
+            rec_path = tmpdir / "flight.bin"
+            r_start = c1.recorder_start(str(rec_path), capacity=256)
+            assert r_start["accepted"] and r_start["active"], r_start
+            lr = c1.set_loop_rate(100.0, rt_priority=50, mlockall=True)
+            assert lr["accepted"] and abs(lr["hz"] - 100.0) < 1e-6, lr
+            # On an unprivileged host, rt_applied must be False with an explicit reason (never lied about).
+            if not lr["rt_applied"]:
+                assert lr.get("reason"), lr
+            h100 = c1.health()
+            assert abs(h100["control_loop"]["target_hz"] - 100.0) < 1.0, h100
+            time.sleep(0.25)
+            r_stop = c1.recorder_stop()
+            assert r_stop["accepted"] and not r_stop["active"] and r_stop["written"] >= 15, r_stop
+            raw = rec_path.read_bytes()
+            assert raw[:8] == b"DUCKRC01"
+            assert len(raw) == 32 + r_stop["written"] * 672, (len(raw), r_stop["written"])
+
             # robot.relax overrides custom mode immediately -> limp.
             assert c1.relax()["accepted"]
             deadline = time.monotonic() + 2.0

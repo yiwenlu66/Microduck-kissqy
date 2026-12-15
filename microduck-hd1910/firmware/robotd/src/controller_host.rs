@@ -22,6 +22,7 @@ use duck_control::safety::{DEFAULT_CUSTOM_MAX_STEP_RAD, Safety};
 use duck_ipc_proto as proto;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::recorder::{DEFAULT_RECORDER_CAPACITY, Record, Recorder};
 use crate::shm::{
     CmdShm, FEATURE_LOCKSTEP, FEATURE_MEASURES_LOAD, FEATURE_MEASURES_VELOCITY,
     FEATURE_PER_JOINT_GAINS, SHM_ABI_VERSION, STATE_FLAG_CUSTOM_ACTIVE, STATE_FLAG_FALLEN,
@@ -466,6 +467,8 @@ struct ExternalBus {
     hold_joints: [JointCommand; NUM_JOINTS],
     /// Joints that had a fresh valid external command on the previous tick.
     active_mask: u32,
+    /// Monotonic timestamp (ns) when the most recent external command was received.
+    last_recv_ns: u64,
 }
 
 impl ExternalBus {
@@ -485,6 +488,7 @@ impl ExternalBus {
             default_sync_mode: SyncMode::LatestWins,
             hold_joints: [default_joint; NUM_JOINTS],
             active_mask: 0,
+            last_recv_ns: 0,
         }
     }
 
@@ -691,6 +695,7 @@ impl ExternalBus {
                         .is_ok()
                     {
                         lease.last_command_seq = Some(payload.command_seq);
+                        self.last_recv_ns = proto::clock::monotonic_ns();
                         if is_lockstep {
                             lockstep_matched = true;
                         }
@@ -792,11 +797,19 @@ pub struct CustomStep {
     pub label: Cow<'static, str>,
 }
 
+/// Outcome of draining non-blocking control-plane requests at the top of a tick.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DrainOutcome {
+    pub torque_cut: bool,
+    pub new_period: Option<Duration>,
+}
+
 /// Control-thread-only owner of [`Manager`] and custom-mode lifecycle.
 pub struct ControllerHost {
     rx: Option<mpsc::Receiver<ControlRequest>>,
     manager: Manager,
     external_bus: Arc<Mutex<ExternalBus>>,
+    recorder: Option<Recorder>,
     /// True whenever the robot is in a custom mode (Hold, Plugin, External).
     custom_active: bool,
     /// True after a custom mode has been entered and its native gains have not yet
@@ -824,6 +837,7 @@ impl ControllerHost {
             manager: Manager::new(DEFAULT_CUSTOM_MAX_STEP_RAD)
                 .expect("default custom slew limit is valid"),
             external_bus: Arc::new(Mutex::new(ExternalBus::new())),
+            recorder: None,
             custom_active: false,
             gains_dirty: false,
             needs_gain_restore: false,
@@ -1114,32 +1128,37 @@ impl ControllerHost {
     }
 
     /// Drain non-blocking control-plane requests at the top of the tick.
-    /// Returns `true` if `Limp` mode requested torque-off (caller updates `bringup = Limp`).
     pub fn drain_requests<T: RobotIo>(
         &mut self,
         safety: &mut Safety<T>,
         sensors: Option<&Sensors>,
         gates: LoopGates,
         plane: &ControlPlane,
-    ) -> bool {
-        let mut torque_cut = false;
+    ) -> DrainOutcome {
+        let mut outcome = DrainOutcome::default();
         while let Some(req) = self.rx.as_mut().and_then(|rx| rx.try_recv().ok()) {
             match req {
                 ControlRequest::SetMode { request, reply } => {
-                    let result =
-                        self.handle_set_mode(request, safety, sensors, gates, plane, &mut torque_cut);
+                    let result = self.handle_set_mode(
+                        request,
+                        safety,
+                        sensors,
+                        gates,
+                        plane,
+                        &mut outcome.torque_cut,
+                    );
                     let _ = reply.send(result);
                 }
                 ControlRequest::Claim { params, reply } => {
-                    let outcome = self.external_bus.lock().unwrap().claim(
+                    let claim_outcome = self.external_bus.lock().unwrap().claim(
                         plane.state_shm().instance_id(),
                         gates.tick,
                         &params,
                     );
-                    if outcome.result.accepted {
+                    if claim_outcome.result.accepted {
                         plane.bump_generation();
                     }
-                    let _ = reply.send(outcome);
+                    let _ = reply.send(claim_outcome);
                 }
                 ControlRequest::Renew { params, reply } => {
                     let res = self.external_bus.lock().unwrap().renew(gates.tick, &params);
@@ -1166,41 +1185,204 @@ impl ControllerHost {
                     }
                 }
                 ControlRequest::SetLoopRate { params, reply } => {
-                    let current_hz = 1e9 / plane.state_shm().period_ns().max(1) as f64;
-                    let _ = reply.send(proto::ControllerLoopRateResult {
-                        accepted: false,
-                        hz: current_hz,
-                        rt_applied: false,
-                        reason: Some(format!(
-                            "loop rate reconfiguration (requested {:.1} Hz) is not yet enabled",
-                            params.hz
-                        )),
-                    });
+                    let (res, maybe_period) = self.handle_set_loop_rate(params, plane);
+                    if let Some(p) = maybe_period {
+                        outcome.new_period = Some(p);
+                    }
+                    let _ = reply.send(res);
                 }
                 ControlRequest::RecorderStart { params, reply } => {
-                    let _ = reply.send(proto::ControllerRecorderResult {
-                        accepted: false,
-                        active: false,
-                        path: Some(params.path),
-                        written: 0,
-                        overruns: 0,
-                        reason: Some("per-tick recorder is not yet enabled".into()),
-                    });
+                    let res = self.handle_recorder_start(params);
+                    let _ = reply.send(res);
                 }
                 ControlRequest::RecorderStop { reply } => {
-                    let _ = reply.send(proto::ControllerRecorderResult {
-                        accepted: true,
-                        active: false,
-                        path: None,
-                        written: 0,
-                        overruns: 0,
-                        reason: None,
-                    });
+                    let res = self.handle_recorder_stop();
+                    let _ = reply.send(res);
                 }
             }
         }
-        self.publish(plane, gates.ready && !torque_cut);
-        torque_cut
+        self.publish(plane, gates.ready && !outcome.torque_cut);
+        outcome
+    }
+
+    fn handle_set_loop_rate(
+        &mut self,
+        params: proto::ControllerSetLoopRateParams,
+        plane: &ControlPlane,
+    ) -> (proto::ControllerLoopRateResult, Option<Duration>) {
+        let current_hz = 1e9 / plane.state_shm().period_ns().max(1) as f64;
+        if !params.hz.is_finite() || !(10.0..=500.0).contains(&params.hz) {
+            return (
+                proto::ControllerLoopRateResult {
+                    accepted: false,
+                    hz: current_hz,
+                    rt_applied: false,
+                    reason: Some("loop rate hz must be finite and in 10.0..=500.0".into()),
+                },
+                None,
+            );
+        }
+        let period = Duration::from_secs_f64(1.0 / params.hz);
+        let period_ns = period.as_nanos().min(u64::MAX as u128) as u64;
+        plane.state_shm().set_period_ns(period_ns);
+
+        let mut rt_requested = false;
+        let mut rt_errors: Vec<String> = Vec::new();
+        if let Some(prio) = params.rt_priority {
+            rt_requested = true;
+            if !(1..=99).contains(&prio) {
+                rt_errors.push(format!("rt_priority {prio} out of 1..=99"));
+            } else {
+                let param = libc::sched_param {
+                    sched_priority: prio,
+                };
+                let rc = unsafe { libc::sched_setscheduler(0, libc::SCHED_FIFO, &param) };
+                if rc != 0 {
+                    rt_errors.push(format!(
+                        "SCHED_FIFO(prio={prio}) failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+            }
+        }
+        if params.mlockall == Some(true) {
+            rt_requested = true;
+            let rc = unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) };
+            if rc != 0 {
+                rt_errors.push(format!(
+                    "mlockall failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        let rt_applied = rt_requested && rt_errors.is_empty();
+        let reason = if rt_errors.is_empty() {
+            None
+        } else {
+            Some(rt_errors.join("; "))
+        };
+        (
+            proto::ControllerLoopRateResult {
+                accepted: true,
+                hz: params.hz,
+                rt_applied,
+                reason,
+            },
+            Some(period),
+        )
+    }
+
+    fn handle_recorder_start(
+        &mut self,
+        params: proto::ControllerRecorderStartParams,
+    ) -> proto::ControllerRecorderResult {
+        if let Some(existing) = &self.recorder {
+            return proto::ControllerRecorderResult {
+                accepted: false,
+                active: true,
+                path: Some(existing.path().to_string_lossy().into_owned()),
+                written: existing.written(),
+                overruns: existing.overruns(),
+                reason: Some("recorder is already running; stop it first".into()),
+            };
+        }
+        let path = PathBuf::from(&params.path);
+        let cap = params.capacity.unwrap_or(DEFAULT_RECORDER_CAPACITY);
+        match Recorder::start(path, cap) {
+            Ok(rec) => {
+                let p = rec.path().to_string_lossy().into_owned();
+                self.recorder = Some(rec);
+                proto::ControllerRecorderResult {
+                    accepted: true,
+                    active: true,
+                    path: Some(p),
+                    written: 0,
+                    overruns: 0,
+                    reason: None,
+                }
+            }
+            Err(e) => proto::ControllerRecorderResult {
+                accepted: false,
+                active: false,
+                path: Some(params.path),
+                written: 0,
+                overruns: 0,
+                reason: Some(format!("failed to start recorder: {e}")),
+            },
+        }
+    }
+
+    fn handle_recorder_stop(&mut self) -> proto::ControllerRecorderResult {
+        match self.recorder.take() {
+            Some(rec) => {
+                let (path, written, overruns) = rec.stop();
+                proto::ControllerRecorderResult {
+                    accepted: true,
+                    active: false,
+                    path: Some(path.to_string_lossy().into_owned()),
+                    written,
+                    overruns,
+                    reason: None,
+                }
+            }
+            None => proto::ControllerRecorderResult {
+                accepted: true,
+                active: false,
+                path: None,
+                written: 0,
+                overruns: 0,
+                reason: None,
+            },
+        }
+    }
+
+    /// Record one completed control tick into the non-blocking binary recorder if active.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_tick(
+        &self,
+        sensors: Option<&Sensors>,
+        sensors_fresh: bool,
+        t_read_ns: u64,
+        t_apply_ns: u64,
+        targets: [f64; NUM_JOINTS],
+        gates: LoopGates,
+    ) {
+        let Some(rec) = &self.recorder else {
+            return;
+        };
+        let Some(sensors) = sensors else {
+            return;
+        };
+        let mut flags = 0u32;
+        if gates.ready {
+            flags |= STATE_FLAG_READY | STATE_FLAG_TORQUE_ON;
+        }
+        if gates.fallen {
+            flags |= STATE_FLAG_FALLEN;
+        }
+        if gates.imu_warm {
+            flags |= STATE_FLAG_IMU_READY;
+        }
+        if sensors_fresh {
+            flags |= STATE_FLAG_SENSORS_FRESH;
+        }
+        if self.custom_active {
+            flags |= STATE_FLAG_CUSTOM_ACTIVE;
+        }
+        let t_recv_ns = self.external_bus.lock().unwrap().last_recv_ns;
+        let mode_code = mode_to_u8(self.effective_mode(gates.ready)) as u32;
+        rec.record(Record::build(
+            gates.tick,
+            t_read_ns,
+            t_recv_ns,
+            t_apply_ns,
+            mode_code,
+            self.owned_mask(),
+            flags,
+            sensors,
+            targets,
+            self.confirmed_gains,
+        ));
     }
 
     fn handle_set_mode<T: RobotIo>(
