@@ -611,6 +611,8 @@ struct RobotState {
     /// Epoch for every timestamp below. `Instant` so the clock cannot go backwards.
     started: Instant,
     ticks: AtomicU64,
+    #[cfg(test)]
+    policy_inferences: AtomicU64,
     /// Ticks whose work overran the period. Cumulative, for diagnosis; the rate check is
     /// what catches a sustained problem.
     missed: AtomicU64,
@@ -808,6 +810,8 @@ impl RobotState {
             control_exited: Arc::new(tokio::sync::Notify::new()),
             started: Instant::now(),
             ticks: AtomicU64::new(0),
+            #[cfg(test)]
+            policy_inferences: AtomicU64::new(0),
             missed: AtomicU64::new(0),
             last_tick_us: AtomicU64::new(0),
             achieved_hz: AtomicU64::new(0),
@@ -3942,13 +3946,17 @@ async fn control_loop<T: RobotIo>(
                             policy_dt,
                             scale_mult,
                         ) {
-                            Ok(step) => (
-                                step.targets,
-                                step.gain,
-                                // A scripted move is motion whatever the twist says; so is walking.
-                                step.busy || command.twist_magnitude() > 0.0,
-                                step.label,
-                            ),
+                            Ok(step) => {
+                                #[cfg(test)]
+                                state.policy_inferences.fetch_add(1, Ordering::Relaxed);
+                                (
+                                    step.targets,
+                                    step.gain,
+                                    // A scripted move is motion whatever the twist says; so is walking.
+                                    step.busy || command.twist_magnitude() > 0.0,
+                                    step.label,
+                                )
+                            },
                             Err(e) => {
                                 tracing::warn!(error = %e, "inference failed; holding");
                                 (hold, policy_cfg.gain, false, "held".into())
@@ -11820,6 +11828,44 @@ mod controller_wiring_tests {
             cmd.joints[duck_control::model::MOUTH_INDEX].gains.kp = self.kp;
             Ok(cmd)
         }
+    }
+
+    #[tokio::test]
+    async fn builtin_inference_is_50_hz_in_a_100_hz_fake_io_loop() {
+        let mut params = Params::default();
+        params.control.hz = 100;
+        params.audio.enabled = false;
+        params.policy.walk = Some(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../policies/walk/policy.onnx")));
+        params.policy.stand = Some("none".into());
+        params.policy.sitstand = Some("none".into());
+        params.policy.ground_pick = Some("none".into());
+        params.policy.kick_left = Some("none".into());
+        params.policy.kick_right = Some("none".into());
+        params.policy.roulade = Some("none".into());
+        params.policy.skills.clear();
+        let state = Arc::new(RobotState::new(&params, Path::new("/test/robotd.toml"), false, false));
+        let intents = Arc::new(Intents::new());
+        let task = tokio::spawn(control_loop(FakeIo::at(DEFAULT_POSITION), state.clone(), intents.clone(),
+            params, PathBuf::from("/nonexistent/robotd.toml"), Duration::from_millis(10), Arc::new(|| {})));
+        intents.request_init();
+        let deadline = Instant::now() + HOME_RAMP + Duration::from_secs(3);
+        while !state.homed.load(Ordering::Relaxed) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(state.homed.load(Ordering::Relaxed));
+        assert!(state.policy_error.load().is_none(), "builtin policy failed to load: {:?}", state.policy_error.load());
+        intents.set_enabled(true);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started = Instant::now();
+        let before = state.policy_inferences.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let count = state.policy_inferences.load(Ordering::Relaxed) - before;
+        let elapsed = started.elapsed().as_secs_f64();
+        state.shutdown.store(true, Ordering::Relaxed);
+        task.await.unwrap();
+        let hz = count as f64 / elapsed;
+        eprintln!("builtin inference cadence: {count} successes / {elapsed:.6}s = {hz:.4} Hz");
+        assert!((hz - 50.0).abs() <= 1.0, "{count} successful builtin inferences in {elapsed}s: {hz} Hz");
     }
 
     struct GainFailureIo { io: FakeIo, failure: Arc<AtomicU64> }
