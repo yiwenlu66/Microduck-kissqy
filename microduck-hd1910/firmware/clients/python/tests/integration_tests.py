@@ -247,6 +247,7 @@ def run_fake_suite(robotd_bin: Path) -> None:
             # Torque-off: SHM state streams, but setMode(external) is refused.
             snap = c1.wait_next_tick(0)
             assert not snap.ready and not snap.torque_on
+            assert snap.confirmed_kp == (0,) * 15 and snap.confirmed_kd == (0,) * 15 and snap.confirmed_torque_limit == (0,) * 15
             refused = c1.set_mode("external")
             assert not refused["accepted"], refused
 
@@ -256,13 +257,18 @@ def run_fake_suite(robotd_bin: Path) -> None:
             snap = c1.read_state()
             assert snap and not snap.ready, snap
             homing_torque = snap.torque_on
+            # R8: confirmed gains reflect armed P5/D0/1000 during stock HOME.
+            assert snap.confirmed_kp == (5,) * 15 and snap.confirmed_kd == (0,) * 15 and snap.confirmed_torque_limit == (1000,) * 15, snap
             assert c1.set_mode("limp")["accepted"]
             time.sleep(2.1)
             snap = c1.read_state()
             assert snap and not snap.ready and not snap.torque_on, snap
+            assert snap.confirmed_kp == (0,) * 15 and snap.confirmed_kd == (0,) * 15 and snap.confirmed_torque_limit == (0,) * 15, snap
             assert homing_torque, "SHM must report confirmed torque during HOME"
 
-            # Bring up via robot.init -> Ready.
+            # Bring up via robot.init -> Ready and record stock HOME/Ready confirmed gains (R8).
+            stock_rec = tmpdir / "fake-stock-home.bin"
+            assert c1.recorder_start(str(stock_rec))["accepted"]
             assert c1.init()["accepted"]
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
@@ -271,6 +277,15 @@ def run_fake_suite(robotd_bin: Path) -> None:
                     break
                 time.sleep(0.05)
             assert snap and snap.ready
+            assert snap.confirmed_kp == (5,) * 15 and snap.confirmed_kd == (0,) * 15 and snap.confirmed_torque_limit == (1000,) * 15, snap
+            assert c1.recorder_stop()["accepted"]
+            stock_rows = read_records(stock_rec)
+            armed_rows = [r for r in stock_rows if r.flags & shm_module.STATE_FLAG_TORQUE_ON]
+            assert armed_rows, "expected armed records during stock HOME/Ready"
+            assert all(
+                r.confirmed_kp == (5,) * 15 and r.confirmed_kd == (0,) * 15 and r.confirmed_torque_limit == (1000,) * 15
+                for r in armed_rows
+            ), armed_rows[0]
             home_pose = list(snap.positions_rad)
 
             # A FIFO without a reader must be rejected without blocking the motor loop.
@@ -326,6 +341,8 @@ def run_fake_suite(robotd_bin: Path) -> None:
             print(f"    lockstep sine: {lockstep['applied']}/{lockstep['ticks']} ticks applied, "
                   f"median lag {lags[len(lags)//2]/1e6:.3f} ms, span {lockstep['span']:.3f} rad")
             assert c1.set_mode("builtin-policy")["accepted"]
+            snap = c1.wait_next_tick(c1.read_state().tick)
+            assert snap.confirmed_kp == (5,) * 15 and snap.confirmed_kd == (0,) * 15 and snap.confirmed_torque_limit == (1000,) * 15, snap
 
             # A second lease's short age must not invalidate the first lease.
             with c1.claim(mask=1, ttl_ms=2000, command_max_age_ms=600) as a, \
@@ -907,6 +924,12 @@ device = "default"
                     break
                 time.sleep(0.05)
             assert snap and snap.ready
+            # R8: SHM reflects confirmed stock P5/D0/1000 after stock HOME before any custom mode.
+            assert (
+                snap.confirmed_kp == (5,) * 15
+                and snap.confirmed_kd == (0,) * 15
+                and snap.confirmed_torque_limit == (1000,) * 15
+            ), snap
             st_armed = ctl({"op": "status"})
             assert all(
                 s["torque"] == 1 and s["p"] == 5 and s["d"] == 0 and s["limit"] == 1000
@@ -925,10 +948,18 @@ device = "default"
             time.sleep(2.1)
             enabled_limp_end = time.monotonic_ns()
             assert all(s["torque"] == 0 for s in ctl({"op": "status"})["servos"])
+            snap_limp = client.read_state()
+            assert (
+                snap_limp.confirmed_kp == (0,) * 15
+                and snap_limp.confirmed_kd == (0,) * 15
+                and snap_limp.confirmed_torque_limit == (0,) * 15
+            ), snap_limp
             writes = [event for event in map(json.loads, wire_log.read_text().splitlines())
                       if enabled_limp_start <= event.get("monotonic_ns", 0) <= enabled_limp_end
                       and event.get("instruction") == "SYNC_WRITE" and event.get("address") == 40]
             assert writes and not any(row["data"] == [1] for event in writes for row in event["writes"])
+            stock_home_rec = tmpdir / "feetech-stock-home.bin"
+            assert client.recorder_start(str(stock_home_rec))["accepted"]
             assert client.init()["accepted"]
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
@@ -937,6 +968,16 @@ device = "default"
                     break
                 time.sleep(0.05)
             assert snap and snap.ready
+            assert client.recorder_stop()["accepted"]
+            ft_stock_rows = read_records(stock_home_rec)
+            ft_armed_rows = [r for r in ft_stock_rows if r.flags & shm_module.STATE_FLAG_TORQUE_ON]
+            assert ft_armed_rows, "expected armed records during Feetech stock HOME/Ready"
+            assert all(
+                r.confirmed_kp == (5,) * 15
+                and r.confirmed_kd == (0,) * 15
+                and r.confirmed_torque_limit == (1000,) * 15
+                for r in ft_armed_rows
+            ), ft_armed_rows[0]
 
             # Recorder must describe actual wire outcomes, not unsent requests.
             rec_path = tmpdir / "wire-outcomes.bin"
@@ -964,6 +1005,8 @@ device = "default"
                 assert failed["command_flags"] & COMMAND_FAILED
                 assert not failed["command_flags"] & COMMAND_TRANSMITTED
                 assert failed["applied_tick"] < failed["tick"]
+                # R8: failed gain confirmation makes gains truly unknown -> zeros in recorder.
+                assert failed["confirmed_kp"] == (0,) * 15 and failed["confirmed_torque_limit"] == (0,) * 15, failed
                 window = [e for e in events if failed["t_read_ns"] <= e["monotonic_ns"] < next(r["t_read_ns"] for r in rows if r["tick"]>failed["tick"])]
                 assert not any(e.get("address")==42 and e.get("instruction")=="SYNC_WRITE" for e in window), window
                 goals = [(e["monotonic_ns"],r["goal_raw"]) for e in events if clamp_start <= e["monotonic_ns"] <= clamp_end and e.get("address")==42 and e.get("instruction")=="SYNC_WRITE" for r in e["writes"] if r["id"]==33]
@@ -978,8 +1021,24 @@ device = "default"
                 assert abs(snap.transmitted_targets_rad[8] - transmitted) < 1e-9
                 assert snap.command_flags & COMMAND_TRANSMITTED
                 assert snap.applied_tick == snap.tick and snap.t_apply_ns <= snap.t_publish_ns
+                handback_rec = tmpdir / "feetech-handback-gains.bin"
+                assert client.recorder_start(str(handback_rec))["accepted"]
                 assert client.set_mode("builtin-policy")["accepted"]
                 time.sleep(1.0)
+                assert client.recorder_stop()["accepted"]
+                snap_hb = client.read_state()
+                assert (
+                    snap_hb.confirmed_kp == (5,) * 15
+                    and snap_hb.confirmed_kd == (0,) * 15
+                    and snap_hb.confirmed_torque_limit == (1000,) * 15
+                ), snap_hb
+                hb_rows = [r for r in read_records(handback_rec) if r.mode == 2]
+                assert hb_rows and all(
+                    r.confirmed_kp == (5,) * 15
+                    and r.confirmed_kd == (0,) * 15
+                    and r.confirmed_torque_limit == (1000,) * 15
+                    for r in hb_rows
+                ), hb_rows[0] if hb_rows else hb_rows
 
             # Custom P8/D3/800 must be restored during an explicit HOME ramp.
             with client.claim(ALL_JOINTS_MASK, ttl_ms=4000, command_max_age_ms=400) as lease:

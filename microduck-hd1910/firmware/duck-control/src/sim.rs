@@ -332,6 +332,10 @@ impl RobotIo for RemoteIo {
         Ok(())
     }
 
+    fn confirmed_joint_gains(&self) -> Option<[crate::controller::Gains; NUM_JOINTS]> {
+        self.last_joint_gains
+    }
+
     fn set_torque(&mut self, on: bool) -> Result<()> {
         let ack: Ack = self.call(&Request::Torque { on })?;
         acked(ack, if on { "torque on" } else { "torque off" })?;

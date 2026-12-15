@@ -521,6 +521,11 @@ impl<T: RobotIo> Safety<T> {
         self.io.read_joint_gains()
     }
 
+    /// Last backend-confirmed per-joint gains in any mode (`None` when limp or unknown).
+    pub fn confirmed_joint_gains(&self) -> Option<[crate::controller::Gains; NUM_JOINTS]> {
+        self.io.confirmed_joint_gains()
+    }
+
     /// Position bound used by custom apply and its stage telemetry, before gains IO.
     pub fn bounded_custom_targets(&self, command: &crate::controller::Command, dt: Duration) -> [f64; NUM_JOINTS] {
         let step = self.custom_max_rate_rad_s * crate::controller::bounded_dt(dt).as_secs_f64();

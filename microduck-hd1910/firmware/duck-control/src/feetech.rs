@@ -2173,6 +2173,7 @@ pub struct FeetechIo {
     command_clamps_total: u64,
     gain_notice_logged: bool,
     confirmed_custom_gains: [Option<crate::controller::Gains>; NUM_JOINTS],
+    last_confirmed_gains: Option<[crate::controller::Gains; NUM_JOINTS]>,
     custom_gains_active: bool,
     telemetry: TelemetryTotals,
     telemetry_sync: SyncTrace,
@@ -2292,6 +2293,7 @@ impl FeetechIo {
             command_clamps_total: 0,
             gain_notice_logged: false,
             confirmed_custom_gains: [None; NUM_JOINTS],
+            last_confirmed_gains: None,
             custom_gains_active: false,
             telemetry: TelemetryTotals::new(),
             telemetry_sync: SyncTrace::default(),
@@ -2725,6 +2727,7 @@ impl RobotIo for FeetechIo {
             return Err(error("custom gains require confirmed enabled torque"));
         }
         self.confirmed_custom_gains = [None; NUM_JOINTS];
+        self.last_confirmed_gains = None;
         let ids = self.ids();
         let rows = self.bus.sync_read(48, 4, &ids)?;
         let mut values = [crate::controller::Gains { kp: 1, kd: 0, torque_limit: 200 }; NUM_JOINTS];
@@ -2737,6 +2740,7 @@ impl RobotIo for FeetechIo {
             values[i] = gain;
         }
         self.confirmed_custom_gains = values.map(Some);
+        self.last_confirmed_gains = Some(values);
         Ok(values)
     }
     fn set_joint_gains(&mut self, gains: &[crate::controller::Gains; NUM_JOINTS]) -> Result<()> {
@@ -2760,15 +2764,18 @@ impl RobotIo for FeetechIo {
             })
             .collect();
         if rows.is_empty() {
+            self.last_confirmed_gains = Some(*gains);
             return Ok(());
         }
         // A failed broadcast or readback may still have changed arbitrary rows.
         // Mark all unknown before touching the wire; the next attempt rewrites all.
         self.confirmed_custom_gains = [None; NUM_JOINTS];
+        self.last_confirmed_gains = None;
         self.custom_gains_active = true;
         self.bus.sync_write(48, &rows)?;
         crate::hd1910_test::verify(&mut self.bus, &rows)?;
         self.confirmed_custom_gains = std::array::from_fn(|i| Some(gains[i]));
+        self.last_confirmed_gains = Some(*gains);
         Ok(())
     }
     fn restore_joint_gains(&mut self) -> Result<()> {
@@ -2790,6 +2797,9 @@ impl RobotIo for FeetechIo {
         self.set_joint_gains(&[normal; NUM_JOINTS])?;
         self.custom_gains_active = false;
         Ok(())
+    }
+    fn confirmed_joint_gains(&self) -> Option<[crate::controller::Gains; NUM_JOINTS]> {
+        self.last_confirmed_gains
     }
     fn set_torque(&mut self, on: bool) -> Result<()> {
         let ids = self.ids();
@@ -2829,6 +2839,7 @@ impl RobotIo for FeetechIo {
         }
         self.command_enabled = false;
         self.torque_state_confirmed = None;
+        self.last_confirmed_gains = None;
         let verify = self
             .bus
             .torque(&ids, on)
@@ -2864,7 +2875,22 @@ impl RobotIo for FeetechIo {
         self.command_enabled = on;
         self.torque_state_confirmed = Some(on);
         self.confirmed_custom_gains = [None; NUM_JOINTS];
-        if !on {
+        if on {
+            let armed = match self.hd1910.test_parameters {
+                Some(p) => crate::controller::Gains {
+                    kp: p.kp,
+                    kd: p.kd,
+                    torque_limit: p.torque_limit,
+                },
+                None => crate::controller::Gains {
+                    kp: crate::deployment::firmware_p(),
+                    kd: 0,
+                    torque_limit: 1000,
+                },
+            };
+            self.last_confirmed_gains = Some([armed; NUM_JOINTS]);
+        } else {
+            self.last_confirmed_gains = None;
             // Torque is confirmed off; restore the final pre-arm tuple in one
             // retryable obligation, never an intermediate model-P profile.
             self.hd1910.disarm(&mut self.bus, self.custom_gains_active)?;
@@ -5526,6 +5552,51 @@ mod hd1910_transport_tests {
         assert!(io.read_joint_gains().is_err());
         assert!(io.confirmed_custom_gains.iter().all(Option::is_none));
         io.set_torque(false).unwrap();
+    }
+
+    #[test]
+    fn confirmed_joint_gains_tracks_arm_custom_restore_failure_and_limp() {
+        use crate::controller::Gains;
+        let (bus, device) = emulator(false);
+        let mut io = FeetechIo::from_bus(bus, calibration()).unwrap();
+        assert_eq!(io.confirmed_joint_gains(), None);
+        for _ in 0..30 {
+            io.read().unwrap();
+        }
+        io.set_torque(true).unwrap();
+        let stock = [Gains {
+            kp: crate::deployment::firmware_p(),
+            kd: 0,
+            torque_limit: 1000,
+        }; NUM_JOINTS];
+        assert_eq!(io.confirmed_joint_gains(), Some(stock));
+
+        let custom = [Gains { kp: 8, kd: 2, torque_limit: 850 }; NUM_JOINTS];
+        io.set_joint_gains(&custom).unwrap();
+        assert_eq!(io.confirmed_joint_gains(), Some(custom));
+
+        // A failed gain confirmation invalidates confirmed gains until re-confirmed.
+        device.faults.lock().unwrap().reject_custom_gain_id = Some(22);
+        let other = [Gains { kp: 9, kd: 1, torque_limit: 800 }; NUM_JOINTS];
+        assert!(io.set_joint_gains(&other).is_err());
+        assert_eq!(io.confirmed_joint_gains(), None);
+        device.faults.lock().unwrap().reject_custom_gain_id = None;
+
+        // Restoring builtin profile confirms P5/D0/1000 again.
+        io.restore_joint_gains().unwrap();
+        assert_eq!(io.confirmed_joint_gains(), Some(stock));
+
+        // Failed readback invalidates confirmed gains.
+        device.regs.lock().unwrap()[22][50] = 0;
+        assert!(io.read_joint_gains().is_err());
+        assert_eq!(io.confirmed_joint_gains(), None);
+        device.regs.lock().unwrap()[22][50] = crate::deployment::firmware_p();
+        assert_eq!(io.read_joint_gains().unwrap(), stock);
+        assert_eq!(io.confirmed_joint_gains(), Some(stock));
+
+        // Limp clears confirmed gains.
+        io.set_torque(false).unwrap();
+        assert_eq!(io.confirmed_joint_gains(), None);
     }
 
     #[test]

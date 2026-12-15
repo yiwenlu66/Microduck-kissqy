@@ -187,6 +187,13 @@ pub trait RobotIo {
         ))
     }
 
+    /// Last backend-confirmed per-joint gain vector across every mode (stock HOME,
+    /// builtin-policy, hold, plugin, external). Returns `None` only when gains are
+    /// genuinely unknown or motors are disarmed/limp.
+    fn confirmed_joint_gains(&self) -> Option<[crate::controller::Gains; NUM_JOINTS]> {
+        None
+    }
+
     /// Torque on or off, every joint.
     ///
     /// On the trait — rather than only on the bus — because bringing the robot up is now something
@@ -431,6 +438,14 @@ impl RobotIo for FakeIo {
             torque_limit: 1000,
         };
         self.set_joint_gains(&[gain; NUM_JOINTS])
+    }
+
+    fn confirmed_joint_gains(&self) -> Option<[crate::controller::Gains; NUM_JOINTS]> {
+        if self.torque == Some(true) {
+            self.last_joint_gains
+        } else {
+            None
+        }
     }
 
     fn set_torque(&mut self, on: bool) -> Result<()> {

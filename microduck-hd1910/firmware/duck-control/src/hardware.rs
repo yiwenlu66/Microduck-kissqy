@@ -31,6 +31,9 @@ impl RobotIo for HardwareIo {
     fn last_transmitted_targets(&self) -> Option<[f64; crate::model::NUM_JOINTS]> {
         self.inner().last_transmitted_targets()
     }
+    fn last_written_targets(&self) -> Option<[f64; crate::model::NUM_JOINTS]> {
+        self.inner().last_written_targets()
+    }
     fn reboot(&mut self, id: u8) -> Result<()> {
         self.inner_mut().reboot(id)
     }
@@ -57,6 +60,9 @@ impl RobotIo for HardwareIo {
     }
     fn restore_joint_gains(&mut self) -> Result<()> {
         self.inner_mut().restore_joint_gains()
+    }
+    fn confirmed_joint_gains(&self) -> Option<[crate::controller::Gains; crate::model::NUM_JOINTS]> {
+        self.inner().confirmed_joint_gains()
     }
     fn set_torque(&mut self, on: bool) -> Result<()> {
         self.inner_mut().set_torque(on)

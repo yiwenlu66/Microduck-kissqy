@@ -1259,7 +1259,7 @@ impl ControllerHost {
             flags,
             sensors,
             command,
-            self.confirmed_gains,
+            safety.confirmed_joint_gains(),
         );
         plane.state_shm().publish(&payload);
     }
@@ -1712,8 +1712,9 @@ impl ControllerHost {
 
     /// Record one completed control tick into the non-blocking binary recorder if active.
     #[allow(clippy::too_many_arguments)]
-    pub fn record_tick(
+    pub fn record_tick<T: RobotIo>(
         &self,
+        safety: &Safety<T>,
         sensors: Option<&Sensors>,
         sensors_fresh: bool,
         t_read_ns: u64,
@@ -1759,7 +1760,7 @@ impl ControllerHost {
             flags,
             sensors,
             command,
-            self.confirmed_gains,
+            safety.confirmed_joint_gains(),
         ));
     }
 

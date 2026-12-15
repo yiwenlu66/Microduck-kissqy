@@ -4343,6 +4343,7 @@ async fn control_loop<T: RobotIo>(
             shm_gates,
         );
         controller_host.record_tick(
+            &safety,
             sensors.as_ref(),
             fresh.is_some(),
             sensors_read_ns,
@@ -11948,6 +11949,9 @@ mod controller_wiring_tests {
         fn restore_joint_gains(&mut self) -> duck_control::io::Result<()> {
             self.0.lock().unwrap().restore_joint_gains()
         }
+        fn confirmed_joint_gains(&self) -> Option<[Gains; NUM_JOINTS]> {
+            self.0.lock().unwrap().confirmed_joint_gains()
+        }
         fn set_torque(&mut self, on: bool) -> duck_control::io::Result<()> {
             self.0.lock().unwrap().set_torque(on)
         }
@@ -11999,6 +12003,9 @@ mod controller_wiring_tests {
         }
         fn restore_joint_gains(&mut self) -> duck_control::io::Result<()> {
             self.inner.restore_joint_gains()
+        }
+        fn confirmed_joint_gains(&self) -> Option<[Gains; NUM_JOINTS]> {
+            self.inner.confirmed_joint_gains()
         }
         fn reboot(&mut self, id: u8) -> duck_control::io::Result<()> {
             self.inner.reboot(id)
@@ -12062,6 +12069,9 @@ mod controller_wiring_tests {
         }
         fn restore_joint_gains(&mut self) -> duck_control::io::Result<()> {
             self.inner.restore_joint_gains()
+        }
+        fn confirmed_joint_gains(&self) -> Option<[Gains; NUM_JOINTS]> {
+            self.inner.confirmed_joint_gains()
         }
         fn reboot(&mut self, id: u8) -> duck_control::io::Result<()> {
             self.inner.reboot(id)
@@ -12144,6 +12154,7 @@ mod controller_wiring_tests {
             self.io.set_joint_gains(gains)
         }
         fn restore_joint_gains(&mut self) -> duck_control::io::Result<()> { self.io.restore_joint_gains() }
+        fn confirmed_joint_gains(&self) -> Option<[Gains; NUM_JOINTS]> { self.io.confirmed_joint_gains() }
         fn imu_ready(&self) -> bool { self.io.imu_ready() }
         fn reboot(&mut self, id: u8) -> duck_control::io::Result<()> { self.io.reboot(id) }
         fn slow_sensors(&mut self) -> duck_control::io::Result<duck_control::SlowSensors> { self.io.slow_sensors() }
