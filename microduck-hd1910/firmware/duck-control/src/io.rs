@@ -123,6 +123,15 @@ pub trait RobotIo {
     /// Backend-quantized and clamped goals from the most recent transmitted write, if available.
     fn last_transmitted_targets(&self) -> Option<[f64; NUM_JOINTS]> { None }
 
+    /// The same write's goals *before* encoder quantization: the finite physical target the
+    /// backend accepted after its own limit clamping.
+    ///
+    /// Slew limiters must accumulate against this and not against the quantized wire value.
+    /// One HD-1910 count is 0.0015 rad, so re-anchoring a limiter to the rounded goal makes a
+    /// step smaller than half a count vanish every tick: a configured rate below ~0.077 rad/s
+    /// at 100 Hz then stalls forever instead of moving slowly.
+    fn last_written_targets(&self) -> Option<[f64; NUM_JOINTS]> { None }
+
     /// Whether [`Sensors::velocities`] from this backend is a measurement.
     ///
     /// [`Sensors`] is fixed-size arrays, so a backend with nothing to report has no way to say
@@ -367,6 +376,10 @@ impl FakeIo {
 }
 
 impl RobotIo for FakeIo {
+    fn last_written_targets(&self) -> Option<[f64; NUM_JOINTS]> {
+        self.last_written.map(|targets| targets.positions)
+    }
+
     fn read(&mut self) -> Result<Sensors> {
         if self.fail_next_read {
             self.fail_next_read = false;

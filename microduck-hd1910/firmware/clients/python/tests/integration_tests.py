@@ -1118,6 +1118,34 @@ device = "default"
             assert client.set_mode("builtin-policy")["accepted"]
             time.sleep(0.3)
 
+            # A configured custom rate below half an HD-1910 count per tick must still move the
+            # joint: the slew anchor accumulates the physical target and is only quantized when
+            # the goal reaches the wire (REVIEW2 R4, at 100 Hz where one tick is 0.46 counts).
+            assert client.set_loop_rate(100)["accepted"]
+            with client.claim(1 << 7, ttl_ticks=400, max_age_ticks=40) as lease:
+                snap = client.read_state()
+                target = list(snap.positions_rad)
+                target[7] += 0.2
+                assert client.set_mode("external", max_rate_rad_s=0.07)["accepted"]
+                sub_start = time.monotonic_ns()
+                for _ in range(100):
+                    lease.write(target, kp=8, kd=3, torque_limit=800)
+                    time.sleep(0.01)
+                sub_end = time.monotonic_ns()
+                sub_goals = [row["goal_raw"]
+                             for event in map(json.loads, wire_log.read_text().splitlines())
+                             if sub_start <= event.get("monotonic_ns", 0) <= sub_end
+                             and event.get("instruction") == "SYNC_WRITE" and event.get("address") == 42
+                             for row in event["writes"] if row["id"] == 32]
+                assert sub_goals, "no ID32 goal reached the wire at all"
+                assert max(sub_goals) - min(sub_goals) >= 8, (
+                    "a 0.07 rad/s custom slew moved only "
+                    f"{max(sub_goals) - min(sub_goals)} counts in 1 s: the anchor is quantized"
+                )
+                assert client.set_mode("builtin-policy")["accepted"]
+                time.sleep(0.3)
+            assert client.set_loop_rate(50)["accepted"]
+
             # A short-age disjoint lease must not shorten another owner's command lifetime.
             with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as a, \
                  client.claim(1 << 8, ttl_ticks=40, max_age_ticks=1) as b:

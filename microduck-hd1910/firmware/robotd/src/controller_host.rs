@@ -1183,7 +1183,13 @@ impl ControllerHost {
         plane: &ControlPlane,
     ) {
         if self.custom_active {
-            self.handback_anchor = if safety.confirmed_torque() == Some(false) { None } else { safety.last_transmitted_targets() };
+            self.handback_anchor = if safety.confirmed_torque() == Some(false) {
+                None
+            } else {
+                // The unquantized goal: a quantized anchor makes the ramp stall for any
+                // configured rate whose per-tick step is smaller than half an encoder count.
+                safety.last_applied_targets()
+            };
         }
         self.manager.limp();
         self.external_bus.lock().unwrap().invalidate_all();

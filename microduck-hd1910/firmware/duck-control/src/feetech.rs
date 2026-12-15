@@ -1606,6 +1606,15 @@ impl JointCalibration {
     /// All rows are converted before any packet is sent. Clamp to measured
     /// mechanical limits, never wrap a single-turn joint across its hard stop.
     pub fn target_raw(&self, radians: f64) -> Result<(u16, bool)> {
+        let (raw, clamped, _) = self.target_raw_bounded(radians)?;
+        Ok((raw, clamped))
+    }
+
+    /// [`Self::target_raw`] plus the finite goal the encoder count was rounded from.
+    ///
+    /// The rounded count is what the servo holds; the bounded float is the physical target
+    /// the slew limiters must accumulate against, or a sub-count step disappears here.
+    pub fn target_raw_bounded(&self, radians: f64) -> Result<(u16, bool, f64)> {
         if !self.calibrated || !radians.is_finite() {
             return Err(error(format!(
                 "{}: target requires a calibrated joint and finite angle",
@@ -1626,7 +1635,7 @@ impl JointCalibration {
                 self.name
             )));
         }
-        Ok((raw as u16, bounded != radians))
+        Ok((raw as u16, bounded != radians, bounded))
     }
 }
 impl Calibration {
@@ -2158,6 +2167,8 @@ pub struct FeetechIo {
     torque_enabled: bool,
     command_enabled: bool,
     last_transmitted_targets: Option<[f64; NUM_JOINTS]>,
+    /// The same write's goals before the 4096-count encoder rounding.
+    last_written_targets: Option<[f64; NUM_JOINTS]>,
     torque_state_confirmed: Option<bool>,
     command_clamps_total: u64,
     gain_notice_logged: bool,
@@ -2276,6 +2287,7 @@ impl FeetechIo {
             torque_enabled: false,
             command_enabled: false,
             last_transmitted_targets: None,
+            last_written_targets: None,
             torque_state_confirmed: None,
             command_clamps_total: 0,
             gain_notice_logged: false,
@@ -2668,6 +2680,7 @@ impl RobotIo for FeetechIo {
         }
         let held = self.held_joint_positions();
         let mut clamps = 0;
+        let mut bounded = [0.0f64; NUM_JOINTS];
         let rows = self
             .calibration
             .joints
@@ -2675,20 +2688,26 @@ impl RobotIo for FeetechIo {
             .zip(targets.positions)
             .enumerate()
             .map(|(i, (joint, radians))| {
-                let (raw, clamped) = joint.target_raw(held[i].unwrap_or(radians))?;
+                let (raw, clamped, limit_bounded) =
+                    joint.target_raw_bounded(held[i].unwrap_or(radians))?;
                 if clamped {
                     clamps += 1;
                 }
+                bounded[i] = limit_bounded;
                 Ok((joint.id, i32::from(raw)))
             })
             .collect::<Result<Vec<_>>>()?;
         self.bus.signed_positions(&rows)?;
         self.last_transmitted_targets = Some(std::array::from_fn(|i| self.calibration.joints[i].position_rad(rows[i].1)));
+        self.last_written_targets = Some(bounded);
         self.command_clamps_total = self.command_clamps_total.saturating_add(clamps);
         Ok(())
     }
     fn last_transmitted_targets(&self) -> Option<[f64; NUM_JOINTS]> {
         self.last_transmitted_targets
+    }
+    fn last_written_targets(&self) -> Option<[f64; NUM_JOINTS]> {
+        self.last_written_targets
     }
     fn set_gain(&mut self, _kp: u16) -> Result<()> {
         // XL330 gains are not a portable unit. Retain the configured HD1910

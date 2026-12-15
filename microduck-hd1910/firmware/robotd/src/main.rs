@@ -4264,10 +4264,11 @@ async fn control_loop<T: RobotIo>(
         }
         let mut handback_complete = false;
         if !custom_mode {
+            // The anchor this steps away from is the backend's *unquantized* last goal, so a
+            // sub-count step accumulates instead of being rounded away every tick. No
+            // half-count reservation is needed here: rounding only choices which count the
+            // same float target lands on, it does not restore the step that was discarded.
             let step = params.safety.handback_rate_rad_s * measured_dt.as_secs_f64();
-            // HD1910 goals round to a 4096-count revolution. Reserve half a
-            // count so wire-level deltas cannot round above the requested rate.
-            let step = if feetech { (step - std::f64::consts::TAU / 8192.0 - 1e-12).max(0.0) } else { step };
             (targets, handback_complete) = controller_host.limit_handback(targets, step);
         }
         let bounded_targets = if let Some(cmd) = custom_command.as_ref() {
@@ -4293,7 +4294,10 @@ async fn control_loop<T: RobotIo>(
                         let fall_gated = applied.limited_by(duck_control::safety::Limit::Fall);
                         let transmitted = safety.last_transmitted_targets().expect("successful apply transmits targets");
                         command_outcome.transmitted(loop_gates.tick, proto::clock::monotonic_ns(), transmitted);
-                        controller_host.on_custom_apply_ok(&cmd, fall_gated || fall_pending, transmitted);
+                        // The manager's slew state advances from the physical goal the
+                        // backend accepted, not from the count the encoder rounded it to.
+                        let applied_targets = safety.last_applied_targets().unwrap_or(transmitted);
+                        controller_host.on_custom_apply_ok(&cmd, fall_gated || fall_pending, applied_targets);
                         if fall_pending {
                             controller_host.restore_after_fall(&mut safety, loop_gates);
                         }
@@ -4312,7 +4316,14 @@ async fn control_loop<T: RobotIo>(
                         let transmitted = safety.last_transmitted_targets().expect("successful apply transmits targets");
                         command_outcome.transmitted(loop_gates.tick, proto::clock::monotonic_ns(), transmitted);
                         targets = transmitted;
-                        controller_host.on_handback_write(Some(transmitted), handback_complete);
+                        // Anchor the handback to the goal that was actually commanded: it is
+                        // the only value that shows a sub-count step making progress.
+                        // Anchor the handback to the goal that was actually commanded: it is
+                        // the only value that shows a sub-count step making progress.
+                        controller_host.on_handback_write(
+                            Some(safety.last_applied_targets().unwrap_or(transmitted)),
+                            handback_complete,
+                        );
                         limits.extend(applied.limits);
                     },
                     // Upstream keeps the last motor goal when a write fails and tries the
@@ -11944,6 +11955,12 @@ mod controller_wiring_tests {
         fn imu_ready(&self) -> bool {
             self.0.lock().unwrap().imu_ready()
         }
+        fn last_transmitted_targets(&self) -> Option<[f64; NUM_JOINTS]> {
+            self.0.lock().unwrap().last_transmitted_targets()
+        }
+        fn last_written_targets(&self) -> Option<[f64; NUM_JOINTS]> {
+            self.0.lock().unwrap().last_written_targets()
+        }
     }
 
     /// Models a partial bus: the torque-off broadcast reaches no servo, so nothing is
@@ -11967,6 +11984,69 @@ mod controller_wiring_tests {
             if !on && self.fail.load(Ordering::SeqCst) {
                 return Err(duck_control::io::IoError::Simulated);
             }
+            self.inner.set_torque(on)
+        }
+        fn read_joint_gains(&mut self) -> duck_control::io::Result<[Gains; NUM_JOINTS]> {
+            self.inner.read_joint_gains()
+        }
+        fn set_joint_gains(&mut self, gains: &[Gains; NUM_JOINTS]) -> duck_control::io::Result<()> {
+            self.inner.set_joint_gains(gains)
+        }
+        fn restore_joint_gains(&mut self) -> duck_control::io::Result<()> {
+            self.inner.restore_joint_gains()
+        }
+        fn reboot(&mut self, id: u8) -> duck_control::io::Result<()> {
+            self.inner.reboot(id)
+        }
+        fn slow_sensors(&mut self) -> duck_control::io::Result<duck_control::SlowSensors> {
+            self.inner.slow_sensors()
+        }
+        fn imu_ready(&self) -> bool {
+            self.inner.imu_ready()
+        }
+    }
+
+    /// A backend with a 4096-count encoder: the goals it accepts are physical floats, the
+    /// goals it reports are those rounded to counts. Every HD-1910 joint behaves this way.
+    struct QuantizedIo {
+        inner: FakeIo,
+        written: Option<[f64; NUM_JOINTS]>,
+        transmitted: Option<[f64; NUM_JOINTS]>,
+    }
+    const ENCODER_COUNT_RAD: f64 = std::f64::consts::TAU / 4096.0;
+    impl QuantizedIo {
+        fn at(positions: [f64; NUM_JOINTS]) -> Self {
+            Self {
+                inner: FakeIo::at(positions),
+                written: None,
+                transmitted: None,
+            }
+        }
+    }
+    impl RobotIo for QuantizedIo {
+        fn read(&mut self) -> duck_control::io::Result<duck_control::Sensors> {
+            self.inner.read()
+        }
+        fn write(&mut self, targets: &duck_control::io::JointTargets) -> duck_control::io::Result<()> {
+            self.inner.write(targets)?;
+            self.written = Some(targets.positions);
+            self.transmitted = Some(
+                targets
+                    .positions
+                    .map(|p| (p / ENCODER_COUNT_RAD).round() * ENCODER_COUNT_RAD),
+            );
+            Ok(())
+        }
+        fn last_transmitted_targets(&self) -> Option<[f64; NUM_JOINTS]> {
+            self.transmitted
+        }
+        fn last_written_targets(&self) -> Option<[f64; NUM_JOINTS]> {
+            self.written
+        }
+        fn set_gain(&mut self, kp: u16) -> duck_control::io::Result<()> {
+            self.inner.set_gain(kp)
+        }
+        fn set_torque(&mut self, on: bool) -> duck_control::io::Result<()> {
             self.inner.set_torque(on)
         }
         fn read_joint_gains(&mut self) -> duck_control::io::Result<[Gains; NUM_JOINTS]> {
@@ -12879,6 +12959,183 @@ mod controller_wiring_tests {
             "init must issue a real torque-on write, not only ramp"
         );
         drop(guard);
+
+        state.shutdown.store(true, Ordering::Relaxed);
+        handle.await.unwrap();
+    }
+
+
+
+    /// A builtin handback whose per-tick step is smaller than one HD-1910 encoder count must
+    /// still make progress. Anchored to the rounded wire goal it moves zero counts forever:
+    /// at 100 Hz the default half-count reservation alone consumed the whole step.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handback_accumulates_a_sub_count_step_to_the_builtin_target() {
+        use std::os::fd::AsRawFd;
+
+        let mut params = Params::default();
+        params.policy.enabled = false;
+        params.audio.enabled = false;
+        params.safety.handback_rate_rad_s = 0.05;
+        let state = Arc::new(RobotState::new(
+            &params,
+            Path::new("/test/robotd.toml"),
+            false,
+            false,
+        ));
+        let intents = Arc::new(Intents::new());
+        let io = Arc::new(std::sync::Mutex::new(QuantizedIo::at(DEFAULT_POSITION)));
+        let handle = tokio::spawn(control_loop(
+            SharedIo(
+                Arc::clone(&io),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(std::sync::Mutex::new(Vec::new())),
+            ),
+            Arc::clone(&state),
+            Arc::clone(&intents),
+            params,
+            PathBuf::from("/nonexistent/robotd.toml"),
+            Duration::from_millis(10),
+            Arc::new(|| {}),
+        ));
+
+        intents.request_init();
+        let deadline = Instant::now() + HOME_RAMP + Duration::from_secs(2);
+        while !state.homed.load(Ordering::Relaxed) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(state.homed.load(Ordering::Relaxed));
+
+        let layout = state.controller_plane.layout();
+        let claim = state
+            .controller_plane
+            .claim(proto::ControllerClaimParams {
+                mask: 1 << 7,
+                ttl_ticks: 2000,
+                max_age_ticks: Some(20),
+                max_age_ms: None,
+                sync_mode: None,
+                lockstep_deadline_us: None,
+            })
+            .await;
+        assert!(claim.result.accepted, "{:?}", claim.result);
+        let tok = shm::decode_token(claim.result.token.as_deref().unwrap()).unwrap();
+        let lease_gen = claim.result.lease_generation.unwrap();
+        let cmd_fd = claim.cmd_fd.expect("expected command memfd");
+        assert!(
+            state
+                .controller_plane
+                .set_mode(controller_host::ModeRequest::External {
+                    max_rate_rad_s: Some(5.0),
+                    sync_mode: None,
+                })
+                .await
+                .unwrap()
+                .custom_active
+        );
+
+        let probe = StateProbe::open(&layout.state_path);
+        let offset = 0.05;
+        let stop = Arc::new(AtomicBool::new(false));
+        let feeder = {
+            let stop_feeder = Arc::clone(&stop);
+            let feeder = std::thread::spawn(move || {
+                let len = std::mem::size_of::<shm::CmdRegion>();
+                let mapped = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        len,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_SHARED,
+                        cmd_fd.as_raw_fd(),
+                        0,
+                    )
+                };
+                assert_ne!(mapped, libc::MAP_FAILED);
+                let region = mapped.cast::<shm::CmdRegion>();
+                let mut seq = 0u64;
+                while !stop_feeder.load(Ordering::Relaxed) {
+                    seq += 1;
+                    let mut payload = shm::CmdPayload {
+                        command_seq: seq,
+                        lease_generation: lease_gen,
+                        target_tick: 0,
+                        t_client_ns: proto::clock::monotonic_ns().max(1),
+                        mask: 1 << 7,
+                        flags: 0,
+                        token: tok,
+                        positions_rad: DEFAULT_POSITION,
+                        kp: [8; 16],
+                        kd: [0; 16],
+                        torque_limit: [1000; 16],
+                        reserved: [0; 1],
+                    };
+                    payload.positions_rad[7] = DEFAULT_POSITION[7] + offset;
+                    unsafe {
+                        let s = &*std::ptr::addr_of!((*region).slot.seq);
+                        let cur = s.load(Ordering::Relaxed);
+                        s.store(cur.wrapping_add(1), Ordering::Release);
+                        std::sync::atomic::fence(Ordering::Release);
+                        std::ptr::write_volatile(
+                            std::ptr::addr_of_mut!((*region).slot.payload),
+                            payload,
+                        );
+                        std::sync::atomic::fence(Ordering::Release);
+                        s.store(cur.wrapping_add(2), Ordering::Release);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                unsafe { libc::munmap(mapped, len) };
+            });
+            feeder
+        };
+
+        // Hold the +0.05 rad offset until it has actually reached the wire.
+        let until = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < until && probe.read().command.transmitted_targets_rad[7] < DEFAULT_POSITION[7] + offset {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let reached = probe.read().command.transmitted_targets_rad[7];
+        assert!(
+            reached >= DEFAULT_POSITION[7] + offset - ENCODER_COUNT_RAD,
+            "external pose never reached the wire: {reached}"
+        );
+
+        // Now hand back: 0.05 rad/s at 10 ms is 0.5 rad/tick... one third of a count.
+        assert!(
+            state
+                .controller_plane
+                .set_mode(controller_host::ModeRequest::BuiltinPolicy)
+                .await
+                .is_ok()
+        );
+        stop.store(true, Ordering::Relaxed);
+        feeder.join().unwrap();
+
+        let mut observed: Vec<f64> = Vec::new();
+        let until = Instant::now() + Duration::from_millis(2500);
+        while Instant::now() < until {
+            observed.push(probe.read().command.transmitted_targets_rad[7]);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let last = *observed.last().unwrap();
+        eprintln!("DEBUG observed transmitted[7] first={} last={} n={}", observed[0], last, observed.len());
+        eprintln!("DEBUG distinct counts: {:?}", observed.iter().map(|v| (v / ENCODER_COUNT_RAD).round() as i64).collect::<Vec<_>>());
+        assert!(
+            last <= DEFAULT_POSITION[7] + 2.0 * ENCODER_COUNT_RAD,
+            "handback stalled: joint 7 stayed at {last} rad after 2.5 s at 0.05 rad/s from +{offset}"
+        );
+        let mut distinct: Vec<f64> = observed
+            .iter()
+            .copied()
+            .map(|v| (v / ENCODER_COUNT_RAD).round())
+            .collect();
+        distinct.dedup();
+        assert!(
+            distinct.len() >= 10,
+            "handback advanced in {} wire steps, not a sub-count accumulation",
+            distinct.len()
+        );
 
         state.shutdown.store(true, Ordering::Relaxed);
         handle.await.unwrap();

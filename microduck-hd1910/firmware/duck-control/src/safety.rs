@@ -175,6 +175,9 @@ pub struct Safety<T: RobotIo> {
     /// Unused by upstream `apply()` so default mode is byte-for-byte unchanged.
     custom_last_applied: Option<[f64; NUM_JOINTS]>,
     last_transmitted: Option<[f64; NUM_JOINTS]>,
+    /// The same successful writes' pre-quantization goals. Slew anchors advance from these:
+    /// a quantized anchor cannot accumulate a sub-count step.
+    last_written: Option<[f64; NUM_JOINTS]>,
     /// Physical target velocity ceiling for custom modes (rad/s).
     custom_max_rate_rad_s: f64,
 }
@@ -192,6 +195,7 @@ impl<T: RobotIo> Safety<T> {
             deadman_armed: false,
             custom_last_applied: None,
             last_transmitted: None,
+            last_written: None,
             custom_max_rate_rad_s: DEFAULT_CUSTOM_MAX_RATE_RAD_S,
         }
     }
@@ -223,6 +227,11 @@ impl<T: RobotIo> Safety<T> {
 
     pub fn last_transmitted_targets(&self) -> Option<[f64; NUM_JOINTS]> {
         self.last_transmitted
+    }
+
+    /// The last successful write's pre-quantization goals: what the slew limiters anchor to.
+    pub fn last_applied_targets(&self) -> Option<[f64; NUM_JOINTS]> {
+        self.last_written
     }
 
     pub fn read(&mut self) -> Result<Sensors, IoError> {
@@ -465,6 +474,7 @@ impl<T: RobotIo> Safety<T> {
             applied.limits.push(Limit::NotFinite);
             self.io.write(&JointTargets::new(hold))?;
             self.last_transmitted = Some(self.io.last_transmitted_targets().unwrap_or(hold));
+            self.last_written = Some(self.io.last_written_targets().unwrap_or(hold));
             return Ok(applied);
         }
         self.runs.not_finite = 0;
@@ -502,6 +512,7 @@ impl<T: RobotIo> Safety<T> {
 
         self.io.write(&JointTargets::new(safe))?;
         self.last_transmitted = Some(self.io.last_transmitted_targets().unwrap_or(safe));
+        self.last_written = Some(self.io.last_written_targets().unwrap_or(safe));
         Ok(applied)
     }
 
@@ -551,7 +562,7 @@ impl<T: RobotIo> Safety<T> {
             let mut applied = self.apply(hold, hold, running_gain)?;
             applied.limits.push(Limit::Fall);
             if hold.iter().all(|v| v.is_finite()) {
-                self.custom_last_applied = self.last_transmitted;
+                self.custom_last_applied = self.last_written;
             }
             return Ok(applied);
         }
@@ -578,7 +589,7 @@ impl<T: RobotIo> Safety<T> {
         if slewed_any {
             applied.limits.push(Limit::Slew);
         }
-        self.custom_last_applied = self.last_transmitted;
+        self.custom_last_applied = self.last_written;
         Ok(applied)
     }
 
