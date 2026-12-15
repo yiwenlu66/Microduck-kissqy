@@ -2842,16 +2842,9 @@ impl RobotIo for FeetechIo {
         self.torque_state_confirmed = Some(on);
         self.confirmed_custom_gains = [None; NUM_JOINTS];
         if !on {
-            // Torque is already confirmed off: restore D and limit as well as P,
-            // then let the original disarm restore the pre-arm P. Always attempt
-            // the original rollback even if the custom-profile restore fails.
-            let custom_restore = if self.custom_gains_active {
-                let rows: Vec<_> = ids.iter().map(|id| (*id, vec![0xe8, 0x03, crate::deployment::firmware_p(), 0])).collect();
-                self.bus.sync_write(48, &rows).and_then(|()| crate::hd1910_test::verify(&mut self.bus, &rows))
-            } else { Ok(()) };
-            let disarm = self.hd1910.disarm(&mut self.bus);
-            custom_restore?;
-            disarm?;
+            // Torque is confirmed off; restore the final pre-arm tuple in one
+            // retryable obligation, never an intermediate model-P profile.
+            self.hd1910.disarm(&mut self.bus, self.custom_gains_active)?;
             self.custom_gains_active = false;
         }
         Ok(())
@@ -4078,6 +4071,7 @@ mod hd1910_transport_tests {
         identity_missing_reads: usize,
         reject_torque_off_id: Option<u8>,
         reject_custom_gain_id: Option<u8>,
+        missing_gain_readback_once: bool,
     }
     type Requests = Arc<Mutex<Vec<(u8, u8, Vec<u8>)>>>;
     struct Emulator {
@@ -4196,6 +4190,10 @@ mod hd1910_transport_tests {
                     }
                 }
                 let fault = fault_source.lock().unwrap().clone();
+                if addr == 48 && fault.missing_gain_readback_once {
+                    fault_source.lock().unwrap().missing_gain_readback_once = false;
+                    continue;
+                }
                 for id in ids {
                     if addr == 56 && fault.missing.contains(&id) {
                         continue;
@@ -5456,6 +5454,32 @@ mod hd1910_transport_tests {
         for id in crate::model::JOINT_IDS {
             assert_eq!(&device.regs.lock().unwrap()[id as usize][48..52], &[0xe8, 0x03, 32, 0]);
         }
+    }
+
+    #[test]
+    fn relax_retry_preserves_prearm_profile_after_custom_readback_failure() {
+        use crate::controller::Gains;
+        let (bus, device) = emulator(false);
+        let mut io = FeetechIo::from_bus(bus, calibration()).unwrap();
+        for _ in 0..30 { io.read().unwrap(); }
+        io.set_torque(true).unwrap();
+        io.set_joint_gains(&[Gains { kp: 8, kd: 3, torque_limit: 800 }; NUM_JOINTS]).unwrap();
+        device.faults.lock().unwrap().missing_gain_readback_once = true;
+        assert!(io.set_torque(false).is_err());
+        for id in crate::model::JOINT_IDS {
+            assert_eq!(&device.regs.lock().unwrap()[id as usize][48..52], &[232, 3, 32, 0]);
+        }
+        let obligation_retained = io.hd1910.diagnostics().restore_pending;
+        device.writes.lock().unwrap().clear();
+        io.set_torque(false).unwrap();
+        io.set_torque(false).unwrap();
+        for id in crate::model::JOINT_IDS {
+            assert_eq!(&device.regs.lock().unwrap()[id as usize][48..52], &[232, 3, 32, 0]);
+        }
+        assert!(obligation_retained);
+        assert!(!io.hd1910.diagnostics().restore_pending);
+        assert!(!device.writes.lock().unwrap().iter().any(|(_, addr, data)|
+            (*addr == 50 && data[0] == 5) || (*addr == 48 && data.len() == 4 && data[2] == 5)));
     }
 
     #[test]

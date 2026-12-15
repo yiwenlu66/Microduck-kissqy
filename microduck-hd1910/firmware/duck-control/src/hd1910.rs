@@ -65,7 +65,7 @@ pub struct State {
     restore: Option<Vec<(u8, Vec<u8>)>>,
     /// servo-test-parameters.json, loaded once before the bus opens; None = V167 path.
     pub(crate) test_parameters: Option<crate::hd1910_test::Parameters>,
-    /// File path only: rows written back at 48 on relax ([E8 03, P before arm, D=0]).
+    /// Pending final profile at 48 on relax ([E8 03, P before arm, D=0]).
     test_restore: Option<Vec<(u8, Vec<u8>)>>,
     applied: bool,
     velocity_delay: Option<(Instant, [f64; NUM_JOINTS])>,
@@ -190,16 +190,27 @@ impl State {
         Ok(())
     }
 
-    pub fn disarm(&mut self, bus: &mut Bus) -> Result<()> {
+    pub fn disarm(&mut self, bus: &mut Bus, restore_custom: bool) -> Result<()> {
         self.applied = false;
         self.velocity_delay = None;
+        if restore_custom && self.test_restore.is_none() {
+            // Restore the FINAL pre-arm P/D/limit tuple directly. Restoring model
+            // P first would overwrite an already-completed pre-arm restoration
+            // on a retry after a lost confirmation. Retain the obligation before IO.
+            self.test_restore = Some(self.snapshots.iter().map(|s| {
+                let p = self.restore.as_ref().and_then(|rows| rows.iter()
+                    .find(|(id, _)| *id == s.id)).map_or(s.temporary_pdi[0], |(_, data)| data[0]);
+                (s.id, vec![0xe8, 0x03, p, 0])
+            }).collect());
+        }
         if let Some(rows) = &self.test_restore {
-            // P before arm, D=0, limit=1000: the state V167 leaves after relax.
             bus.sync_write(48, rows)?;
             crate::hd1910_test::verify(bus, rows)?;
+            // This full tuple subsumes the legacy P-only restoration. Consume
+            // neither saved row set until all of it has been confirmed.
             self.test_restore = None;
-        }
-        if let Some(rows) = &self.restore {
+            self.restore = None;
+        } else if let Some(rows) = &self.restore {
             bus.sync_write(50, rows)?;
             verify_gains(bus, rows)?;
             self.restore = None;

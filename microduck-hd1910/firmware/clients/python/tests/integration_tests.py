@@ -1009,6 +1009,28 @@ device = "default"
                 handback = client.set_mode("builtin-policy")
                 assert handback["accepted"], handback
 
+            # Relax retry must never reintroduce model P after restoring pre-arm P32.
+            with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as lease:
+                assert client.set_mode("external")["accepted"]
+                target = list(client.read_state().positions_rad)
+                for _ in range(5):
+                    lease.write(target, kp=8, kd=3, torque_limit=800)
+                    time.sleep(0.02)
+                ctl({"op": "fault", "kind": "missing", "id": 32, "opcode": 130, "address": 48, "count": 1})
+                assert client.relax()["accepted"]
+                time.sleep(0.15)
+                first = ctl({"op": "status"})["servos"]
+                assert all((s["torque"], s["p"], s["d"], s["limit"]) == (0,32,0,1000) for s in first), first
+                retry_start = time.monotonic_ns()
+                assert client.relax()["accepted"]
+                time.sleep(0.15)
+                second = ctl({"op": "status"})["servos"]
+                assert all((s["torque"], s["p"], s["d"], s["limit"]) == (0,32,0,1000) for s in second), second
+                rows = [r for e in map(json.loads, wire_log.read_text().splitlines())
+                        if e.get("monotonic_ns", 0) >= retry_start and e.get("instruction") == "SYNC_WRITE"
+                        and e.get("address") in (48,50) for r in e["writes"]]
+                assert all(r["data"] in ([232,3,32,0], [32]) for r in rows), rows
+
             # A failed torque readback during HOME cannot be reported as accepted
             # or allow the HOME ramp to finish and report Ready.
             assert client.relax()["accepted"]

@@ -13,3 +13,7 @@ Fake and simulation backends accept all four. The built-in policy and its
 command/head/body EMAs stay on a monotonic 50 Hz wall-clock schedule; intermediate
 motor ticks retain the previous policy output. Overruns skip obsolete deadlines,
 not inference by tick count; missed observations are not replayed in a burst.
+
+Relax restores the final pre-arm P / D=0 / torque-limit=1000 tuple directly after
+confirmed torque-off. A lost gain readback retains the entire saved restoration
+until confirmation; retries cannot reintroduce the model P in between restores.
