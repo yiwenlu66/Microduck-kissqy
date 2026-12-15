@@ -720,14 +720,12 @@ impl ExternalBus {
 
     fn step_external(&mut self, state: &State) -> Result<Command, String> {
         let _ = self.poll_shm(state.tick);
-        // Use the tightest max_age across active leases (default DEFAULT_MAX_AGE_TICKS).
-        let max_age = self
-            .leases
-            .iter()
-            .map(|l| l.max_age_ticks)
-            .min()
-            .unwrap_or(DEFAULT_MAX_AGE_TICKS);
-        let (expired_mask, _stale_mask, slots) = self.book.sample(state.tick, max_age);
+        let leases = &self.leases;
+        let (expired_mask, _stale_mask, slots) = self.book.sample_by_age(state.tick, |token| {
+            leases.iter().find(|lease| lease.token == token)
+                .map(|lease| lease.max_age_ticks)
+                .expect("every lease book entry has an external lease")
+        });
         if expired_mask != 0 {
             self.leases.retain(|l| state.tick < l.expires_tick);
             self.next_generation = self.next_generation.wrapping_add(1).max(1);

@@ -162,6 +162,19 @@ def run_fake_suite(robotd_bin: Path) -> None:
                 time.sleep(0.05)
             assert snap and snap.ready
 
+            # A second lease's short age must not invalidate the first lease.
+            with c1.claim(mask=1, ttl_ticks=100, max_age_ticks=30) as a, \
+                 c2.claim(mask=2, ttl_ticks=30, max_age_ticks=1):
+                assert c1.set_mode("external", max_step_rad=0.05)["accepted"]
+                snap = c1.wait_next_tick(snap.tick)
+                goal = list(snap.positions_rad)
+                goal[0] += 0.3
+                a.write(goal)
+                time.sleep(0.22)
+                snap = c1.read_state()
+                assert abs(snap.last_targets_rad[0] - goal[0]) < 0.01, snap.last_targets_rad[0]
+                assert c1.set_mode("builtin-policy")["accepted"]
+
             # Claim joints 0 and 5 (mask = 0b100001) on c1.
             lease1 = c1.claim(mask=0b100001, ttl_ticks=18, max_age_ticks=3, sync_mode="latest")
             # Overlapping claim on c2 must be DENIED.
@@ -593,6 +606,27 @@ device = "default"
                 s["torque"] == 1 and s["p"] == 5 and s["d"] == 0 and s["limit"] == 1000
                 for s in st_armed["servos"]
             ), st_armed
+
+            # A short-age disjoint lease must not shorten another owner's command lifetime.
+            with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as a, \
+                 client.claim(1 << 8, ttl_ticks=40, max_age_ticks=1) as b:
+                assert client.set_mode("external", max_step_rad=0.25)["accepted"]
+                snap = client.wait_next_tick(snap.tick)
+                target = list(snap.positions_rad)
+                target[7] = 0.3
+                a.write(target)
+                time.sleep(0.14)
+                age_window_start = time.monotonic_ns()
+                time.sleep(0.12)
+                age_window_end = time.monotonic_ns()
+                age_events = [json.loads(line) for line in wire_log.read_text().splitlines()]
+                age_goals = [row["goal_raw"] for event in age_events
+                             if age_window_start <= event.get("monotonic_ns", 0) <= age_window_end
+                             and event.get("instruction") == "SYNC_WRITE" and event.get("address") == 42
+                             for row in event["writes"] if row["id"] == 32]
+                # ID 32 calibration: direction -1, zero 2019; 0.3 rad is raw 1823.
+                assert len(age_goals) >= 2 and all(abs(raw - 1823) <= 2 for raw in age_goals), age_goals
+                assert client.set_mode("builtin-policy")["accepted"]
 
             # Claim all joints, enter external mode, and write custom gains on ONLY
             # joint 0 (ID 20: kp=12, kd=4, limit=800) and joint 2 (ID 22: kp=9, kd=2, limit=750).

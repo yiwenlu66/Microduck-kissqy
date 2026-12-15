@@ -116,6 +116,16 @@ impl LeaseBook {
         tick: u64,
         max_age_ticks: u64,
     ) -> (u32, u32, [Option<JointCommand>; NUM_JOINTS]) {
+        self.sample_by_age(tick, |_| max_age_ticks)
+    }
+
+    /// Evaluate each lease with its own age limit. Stale slots are discarded:
+    /// a later change in limits cannot reactivate an already-invalid command.
+    pub fn sample_by_age(
+        &mut self,
+        tick: u64,
+        max_age_ticks: impl Fn(Token) -> u64,
+    ) -> (u32, u32, [Option<JointCommand>; NUM_JOINTS]) {
         let mut expired = 0;
         self.leases.retain(|lease| {
             if tick >= lease.expires {
@@ -127,17 +137,19 @@ impl LeaseBook {
         });
         let mut output = [None; NUM_JOINTS];
         let mut stale = 0;
-        for lease in &self.leases {
-            for (i, slot) in lease.commands.iter().enumerate() {
+        for lease in &mut self.leases {
+            let max_age = max_age_ticks(lease.token);
+            for (i, slot) in lease.commands.iter_mut().enumerate() {
                 if lease.mask & (1 << i) == 0 {
                     continue;
                 }
-                if let Some((command, received)) = slot {
-                    if tick >= *received && tick - received <= max_age_ticks {
-                        output[i] = Some(*command);
+                if let Some((command, received)) = *slot {
+                    if tick >= received && tick - received <= max_age {
+                        output[i] = Some(command);
                         continue;
                     }
                 }
+                *slot = None;
                 stale |= 1 << i;
             }
         }
@@ -181,6 +193,36 @@ mod tests {
         assert_eq!(b.sample(20, 2).0, 0b111);
         assert!(b.renew(a, 20, 10).is_err());
         b.claim([3; 16], 0b11, 20, 10).unwrap();
+    }
+    #[test]
+    fn disjoint_leases_use_their_own_age_limits() {
+        let mut b = LeaseBook::default();
+        let a = [1; 16];
+        let other = [2; 16];
+        b.claim(a, 1, 10, 100).unwrap();
+        b.claim(other, 2, 10, 5).unwrap();
+        b.submit(a, 10, 1, 1, &command(0.3)).unwrap();
+        b.submit(other, 10, 1, 2, &command(0.2)).unwrap();
+        let age = |token| if token == a { 100 } else { 1 };
+        let (_, stale, slots) = b.sample_by_age(12, age);
+        assert_eq!(stale, 2);
+        assert_eq!(slots[0].unwrap().position_rad, 0.3);
+        assert!(slots[1].is_none());
+        let (expired, _, slots) = b.sample_by_age(15, age);
+        assert_eq!(expired, 2);
+        assert_eq!(slots[0].unwrap().position_rad, 0.3);
+    }
+    #[test]
+    fn stale_command_cannot_reactivate_when_age_limit_increases() {
+        let mut b = LeaseBook::default();
+        let token = [1; 16];
+        b.claim(token, 1, 10, 100).unwrap();
+        b.submit(token, 10, 1, 1, &command(0.3)).unwrap();
+        assert!(b.sample(12, 1).2[0].is_none());
+        assert!(b.sample(13, 100).2[0].is_none(), "stale command resumed without a new sequence");
+        assert!(b.submit(token, 13, 1, 1, &command(0.3)).is_err());
+        b.submit(token, 13, 2, 1, &command(0.2)).unwrap();
+        assert_eq!(b.sample(13, 100).2[0].unwrap().position_rad, 0.2);
     }
     #[test]
     fn invalid_frame_is_not_partially_applied() {
