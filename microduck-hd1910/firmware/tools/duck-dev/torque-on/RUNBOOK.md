@@ -146,7 +146,9 @@ done
 Run with a fresh private directory and wait for healthy IMU, rate and voltage.
 FakeIo cannot inject a runtime tilt; **b** reports this sub-step skipped, and
 the wire emulator exercises it at 90° and back to 0°. FakeIo doesn't publish
-native current data. Neither emulator tests human support, mechanism loads,
+native current data or a hardware torque verdict on the legacy `robot.state`
+stream; the fake run checks limp in ABI2 SHM/recorder. The wire run requires
+both streams. Neither emulator tests human support, mechanism loads,
 current limits or stiffness. `--auto-confirm` checks local socket-peer identity
 and requires `--fake` or a matched Feetech emulator PTY; it refuses `/run` and
 will never auto-confirm hardware. Host deployment rehearsal:

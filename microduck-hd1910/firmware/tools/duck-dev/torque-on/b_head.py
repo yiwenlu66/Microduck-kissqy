@@ -74,6 +74,11 @@ def crash(r):
 def body(r):
     r.init('Hold trunk upright in air. Expect HOME, then only yaw oscillation at ±2° for 10 s')
     s = crash(r)
+    # This is an independent client connection, not a renewal of the dead child's token.
+    new = Client(str(r.args.socket), timeout=1)
+    r.client.close()
+    r.client = new
+    require(new.layout()['instance_id'] == r.instance, 'daemon changed after SIGKILL')
     pub = Publisher(r, HEAD_MASK)
     before = head_hold(r, pub, s.positions_rad, OFFSET)
     print('Expect yaw return from +8° to HOME without a snap. Keep trunk held.', flush=True)

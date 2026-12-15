@@ -292,13 +292,18 @@ class Run:
         started = time.monotonic()
         self.observe(duration, check)
         frame = state_frame(self.args.socket)
-        require(frame['t_ns'] >= first.t_read_ns and frame['safety']['limp'] is True,
-                f'robot.state disagrees about limp: {frame["safety"]}')
+        require(frame['t_ns'] >= first.t_read_ns, 'stale robot.state frame')
+        stream_limp = frame['safety']['limp']
+        # Legacy fake robot.state only maps the stock limp-fall gain state;
+        # there is no native servo confirmation to expose in that stream.
+        if self.target != 'fake':
+            require(stream_limp is True, f'robot.state disagrees about limp: {frame["safety"]}')
         s = self.sample()
         check(s)
         self.note('confirmed limp', first_tick=first.tick, last_tick=s.tick,
                   seconds=time.monotonic()-started, mode=s.mode_name, flags=s.flags,
-                  owned_mask=s.owned_mask, safety_limp=frame['safety']['limp'])
+                  owned_mask=s.owned_mask, safety_limp=stream_limp,
+                  required_stream_limp=self.target != 'fake')
         return s
 
     def init(self, instructions, *, wait_ready=True):
