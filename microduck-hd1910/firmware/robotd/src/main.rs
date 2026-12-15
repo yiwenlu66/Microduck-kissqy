@@ -4201,6 +4201,14 @@ async fn control_loop<T: RobotIo>(
                 }
             }
         }
+        let mut handback_complete = false;
+        if !custom_mode {
+            let step = params.safety.handback_rate_rad_s * period.as_secs_f64();
+            // HD1910 goals round to a 4096-count revolution. Reserve half a
+            // count so wire-level deltas cannot round above the requested rate.
+            let step = if feetech { (step - std::f64::consts::TAU / 8192.0 - 1e-12).max(0.0) } else { step };
+            (targets, handback_complete) = controller_host.limit_handback(targets, step);
+        }
         if startup_pose_ready && !controller_host.blocks_normal_goals() {
             if let Some(cmd) = custom_command {
                 let fall_pending = controller_host.fall_restore_pending();
@@ -4228,7 +4236,10 @@ async fn control_loop<T: RobotIo>(
                 }
             } else if !custom_mode {
                 match safety.apply(targets, hold, gain) {
-                    Ok(applied) => limits.extend(applied.limits),
+                    Ok(applied) => {
+                        controller_host.on_handback_write(safety.last_transmitted_targets(), handback_complete);
+                        limits.extend(applied.limits);
+                    },
                     // Upstream keeps the last motor goal when a write fails and tries the
                     // next tick. A transport error is not an instruction to drop the robot.
                     Err(e) => tracing::warn!(error = %e, "bus write failed"),
@@ -11743,14 +11754,16 @@ mod controller_wiring_tests {
     use super::*;
     use duck_control::controller::{Command as CtrlCommand, Controller as CtrlTrait, Gains, Mode as CtrlMode, State as CtrlState};
 
-    struct SharedIo(Arc<std::sync::Mutex<FakeIo>>, Arc<AtomicBool>);
+    struct SharedIo(Arc<std::sync::Mutex<FakeIo>>, Arc<AtomicBool>, Arc<std::sync::Mutex<Vec<[f64; NUM_JOINTS]>>>);
 
     impl RobotIo for SharedIo {
         fn read(&mut self) -> duck_control::io::Result<duck_control::Sensors> {
             self.0.lock().unwrap().read()
         }
         fn write(&mut self, targets: &duck_control::io::JointTargets) -> duck_control::io::Result<()> {
-            self.0.lock().unwrap().write(targets)
+            self.0.lock().unwrap().write(targets)?;
+            self.2.lock().unwrap().push(targets.positions);
+            Ok(())
         }
         fn set_gain(&mut self, kp: u16) -> duck_control::io::Result<()> {
             self.0.lock().unwrap().set_gain(kp)
@@ -11805,7 +11818,7 @@ mod controller_wiring_tests {
         let intents = Arc::new(Intents::new());
         let io = Arc::new(std::sync::Mutex::new(FakeIo::at(DEFAULT_POSITION)));
         let fail = Arc::new(AtomicBool::new(false));
-        let handle = tokio::spawn(control_loop(SharedIo(Arc::clone(&io), Arc::clone(&fail)), Arc::clone(&state), Arc::clone(&intents), params, PathBuf::from("/nonexistent/robotd.toml"), Duration::from_millis(5), Arc::new(|| {})));
+        let handle = tokio::spawn(control_loop(SharedIo(Arc::clone(&io), Arc::clone(&fail), Arc::new(std::sync::Mutex::new(Vec::new()))), Arc::clone(&state), Arc::clone(&intents), params, PathBuf::from("/nonexistent/robotd.toml"), Duration::from_millis(5), Arc::new(|| {})));
         intents.request_init();
         let deadline = Instant::now() + HOME_RAMP + Duration::from_secs(2);
         while !state.homed.load(Ordering::Relaxed) && Instant::now() < deadline { tokio::time::sleep(Duration::from_millis(10)).await; }
@@ -11843,7 +11856,7 @@ mod controller_wiring_tests {
         let intents = Arc::new(Intents::new());
         let io = Arc::new(std::sync::Mutex::new(FakeIo::at(DEFAULT_POSITION)));
         let handle = tokio::spawn(control_loop(
-            SharedIo(Arc::clone(&io), Arc::new(AtomicBool::new(false))),
+            SharedIo(Arc::clone(&io), Arc::new(AtomicBool::new(false)), Arc::new(std::sync::Mutex::new(Vec::new()))),
             Arc::clone(&state),
             Arc::clone(&intents),
             params,
@@ -11961,6 +11974,39 @@ mod controller_wiring_tests {
     }
 
     #[tokio::test]
+    async fn custom_exit_ramps_from_last_written_goal() {
+        let mut params = Params::default();
+        params.policy.enabled = false;
+        params.audio.enabled = false;
+        let state = Arc::new(RobotState::new(&params, Path::new("/test/robotd.toml"), false, false));
+        let intents = Arc::new(Intents::new());
+        let io = Arc::new(std::sync::Mutex::new(FakeIo::at(DEFAULT_POSITION)));
+        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let handle = tokio::spawn(control_loop(SharedIo(Arc::clone(&io), Arc::new(AtomicBool::new(false)), Arc::clone(&writes)), Arc::clone(&state), Arc::clone(&intents), params, PathBuf::from("/nonexistent/robotd.toml"), Duration::from_millis(5), Arc::new(|| {})));
+        intents.request_init();
+        let deadline = Instant::now() + HOME_RAMP + Duration::from_secs(2);
+        while !state.homed.load(Ordering::Relaxed) && Instant::now() < deadline { tokio::time::sleep(Duration::from_millis(10)).await; }
+        assert!(state.homed.load(Ordering::Relaxed));
+        state.controller_plane.set_mode(controller_host::ModeRequest::Custom {
+            mode: CtrlMode::External, controller: Box::new(FixedJointTarget { target: 0.6, mouth_target: 0.0, kp: 8 }),
+            owned_mask: controller_host::ALL_JOINTS_MASK, max_step_rad: Some(0.1),
+        }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let before = io.lock().unwrap().last_written.unwrap().positions[0];
+        assert!((before - 0.6).abs() < 1e-6);
+        writes.lock().unwrap().clear();
+        state.controller_plane.set_mode(controller_host::ModeRequest::BuiltinPolicy).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let samples: Vec<f64> = writes.lock().unwrap().iter().map(|p| p[0]).collect();
+        assert!(!samples.is_empty());
+        for (a, b) in std::iter::once(before).chain(samples.iter().copied()).zip(samples.iter().copied()) {
+            assert!((a-b).abs() <= 0.002501, "unbounded handback: {a} -> {b}");
+        }
+        state.shutdown.store(true, Ordering::Relaxed);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn custom_fall_captures_measured_pose_and_restores_gains() {
         let mut params = Params::default();
         params.policy.enabled = false;
@@ -11976,7 +12022,7 @@ mod controller_wiring_tests {
         let intents = Arc::new(Intents::new());
         let io = Arc::new(std::sync::Mutex::new(FakeIo::at(DEFAULT_POSITION)));
         let handle = tokio::spawn(control_loop(
-            SharedIo(Arc::clone(&io), Arc::new(AtomicBool::new(false))),
+            SharedIo(Arc::clone(&io), Arc::new(AtomicBool::new(false)), Arc::new(std::sync::Mutex::new(Vec::new()))),
             Arc::clone(&state),
             Arc::clone(&intents),
             params,
@@ -12053,7 +12099,7 @@ mod controller_wiring_tests {
         let intents = Arc::new(Intents::new());
         let io = Arc::new(std::sync::Mutex::new(FakeIo::at(DEFAULT_POSITION)));
         let handle = tokio::spawn(control_loop(
-            SharedIo(Arc::clone(&io), Arc::new(AtomicBool::new(false))),
+            SharedIo(Arc::clone(&io), Arc::new(AtomicBool::new(false)), Arc::new(std::sync::Mutex::new(Vec::new()))),
             Arc::clone(&state),
             Arc::clone(&intents),
             params,

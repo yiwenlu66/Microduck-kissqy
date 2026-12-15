@@ -120,6 +120,9 @@ pub trait RobotIo {
     fn read(&mut self) -> Result<Sensors>;
     fn write(&mut self, targets: &JointTargets) -> Result<()>;
 
+    /// Backend-quantized and clamped goals from the most recent transmitted write, if available.
+    fn last_transmitted_targets(&self) -> Option<[f64; NUM_JOINTS]> { None }
+
     /// Whether [`Sensors::velocities`] from this backend is a measurement.
     ///
     /// [`Sensors`] is fixed-size arrays, so a backend with nothing to report has no way to say

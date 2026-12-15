@@ -794,7 +794,7 @@ device = "default"
                 assert abs(client.read_state().positions_rad[7] - 0.30) < 0.03
                 home_start = time.monotonic_ns()
                 assert client.enable(False)["accepted"]
-                time.sleep(0.5)
+                time.sleep(1.0)  # 0.3 rad handback at 0.5 rad/s plus settling
                 assert abs(client.read_state().positions_rad[7]) < 0.03
                 home_writes = [event for event in map(json.loads, wire_log.read_text().splitlines())
                                if event.get("monotonic_ns", 0) >= home_start
@@ -827,6 +827,37 @@ device = "default"
                 gain_rows = [r for e in writes if e.get("address") == 48 for r in e["writes"] if r["id"] == 32]
                 assert all(r["data"] == [32, 3, 8, 3] for r in gain_rows), gain_rows
                 assert client.set_mode("builtin-policy")["accepted"]
+
+            # Hand back at most 0.5 rad/s from the last transmitted goal, with and without policy.
+            for policy_enabled in (False, True):
+                if policy_enabled:
+                    time.sleep(1.0)
+                    assert client.enable(True)["accepted"]
+                    time.sleep(0.2)
+                with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as lease:
+                    assert client.set_mode("external", max_step_rad=0.1)["accepted"]
+                    target = list(client.read_state().positions_rad)
+                    target[7] = 0.30
+                    for _ in range(25):
+                        lease.write(target, kp=8, kd=3, torque_limit=800)
+                        time.sleep(0.02)
+                    assert abs(client.read_state().positions_rad[7] - 0.30) < 0.03
+                    start = time.monotonic_ns()
+                    assert client.set_mode("builtin-policy")["accepted"]
+                    time.sleep(0.18)
+                    end = time.monotonic_ns()
+                    events = [json.loads(line) for line in wire_log.read_text().splitlines() if line.strip()]
+                    goals = [(e["monotonic_ns"], r["goal_raw"]) for e in events if e.get("instruction") == "SYNC_WRITE" and e.get("address") == 42 and e.get("monotonic_ns", 0) <= end for r in e["writes"] if r["id"] == 32]
+                    before = [goal for ts, goal in goals if ts < start][-1]
+                    after = [goal for ts, goal in goals if ts >= start]
+                    assert len(after) >= 3
+                    restore = next(e for e in events if start <= e.get("monotonic_ns", 0) <= end and e.get("instruction") == "SYNC_WRITE" and e.get("address") == 48 and any(r["id"] == 32 and r["data"] == [232, 3, 5, 0] for r in e["writes"]))
+                    confirmation = next(e for e in events if e.get("instruction") == "SYNC_READ" and e.get("address") == 48 and e.get("monotonic_ns", 0) > restore["monotonic_ns"])
+                    assert not any(restore["monotonic_ns"] < ts < confirmation["monotonic_ns"] for ts, _ in goals), "goals resumed before gain confirmation"
+                    assert all(abs(a-b) <= 6 for a, b in zip([before] + after, after)), (policy_enabled, before, after)
+                if policy_enabled:
+                    assert client.enable(False)["accepted"]
+                    time.sleep(1.0)
 
             # A short-age disjoint lease must not shorten another owner's command lifetime.
             with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as a, \

@@ -175,6 +175,7 @@ pub struct Safety<T: RobotIo> {
     /// Last applied targets in custom mode, used for target slew limiting.
     /// Unused by upstream `apply()` so default mode is byte-for-byte unchanged.
     custom_last_applied: Option<[f64; NUM_JOINTS]>,
+    last_transmitted: Option<[f64; NUM_JOINTS]>,
     /// Per-tick target slew ceiling for custom modes (rad/tick).
     custom_max_step_rad: f64,
 }
@@ -191,6 +192,7 @@ impl<T: RobotIo> Safety<T> {
             runs: LimitRuns::default(),
             deadman_armed: false,
             custom_last_applied: None,
+            last_transmitted: None,
             custom_max_step_rad: DEFAULT_CUSTOM_MAX_STEP_RAD,
         }
     }
@@ -218,6 +220,10 @@ impl<T: RobotIo> Safety<T> {
     /// The exact targets last written by [`Self::apply_custom`].
     pub fn last_custom_targets(&self) -> Option<[f64; NUM_JOINTS]> {
         self.custom_last_applied
+    }
+
+    pub fn last_transmitted_targets(&self) -> Option<[f64; NUM_JOINTS]> {
+        self.last_transmitted
     }
 
     pub fn read(&mut self) -> Result<Sensors, IoError> {
@@ -459,6 +465,7 @@ impl<T: RobotIo> Safety<T> {
             }
             applied.limits.push(Limit::NotFinite);
             self.io.write(&JointTargets::new(hold))?;
+            self.last_transmitted = Some(self.io.last_transmitted_targets().unwrap_or(hold));
             return Ok(applied);
         }
         self.runs.not_finite = 0;
@@ -495,6 +502,7 @@ impl<T: RobotIo> Safety<T> {
         }
 
         self.io.write(&JointTargets::new(safe))?;
+        self.last_transmitted = Some(self.io.last_transmitted_targets().unwrap_or(safe));
         Ok(applied)
     }
 

@@ -1714,6 +1714,8 @@ pub struct SafetyParams {
     pub fall_gravity_z: f64,
     /// How long that has to hold. Debounced so a firm footfall is not a fall.
     pub fall_debounce_ms: u64,
+    /// Maximum custom-to-builtin handback speed in radians per second.
+    pub handback_rate_rad_s: f64,
     /// Intent age past which the velocity is zeroed. Stop, not limp.
     pub deadman_ms: u64,
     /// The gain limp-fall yields at — low enough to give way rather than fight the floor.
@@ -1799,6 +1801,7 @@ impl Default for SafetyParams {
         Self {
             fall_gravity_z: -0.5,
             fall_debounce_ms: 200,
+            handback_rate_rad_s: 0.5,
             deadman_ms: 500,
             gain_limp: 50,
             battery_empty_shutdown: true,
@@ -1940,6 +1943,18 @@ impl ImuQuaternion {
 #[cfg(test)]
 mod imu_bus_protocol_tests {
     use super::*;
+
+    #[test]
+    fn handback_rate_defaults_and_rejects_nonpositive_or_nonfinite() {
+        let defaults = Params::default();
+        assert_eq!(defaults.safety.handback_rate_rad_s, 0.5);
+        let mut params: Params = toml::from_str("[safety]\nhandback_rate_rad_s=0.25\n").unwrap();
+        assert!(params.validate(Path::new("test.toml")).is_ok());
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            params.safety.handback_rate_rad_s = invalid;
+            assert!(params.validate(Path::new("test.toml")).is_err());
+        }
+    }
 
     #[test]
     fn imu_profile_defaults_to_legacy_and_accepts_only_explicit_qinmo_on_feetech() {
@@ -2280,6 +2295,8 @@ pub enum ParamsError {
         min: u32,
         max: u32,
     },
+    #[error("{path}: safety.handback_rate_rad_s must be positive and finite, got {got}")]
+    HandbackRate { path: String, got: f64 },
     #[error("{path}: trunk_imu: {reason}")]
     TrunkImu { path: String, reason: String },
     #[error("{path}: {reason}")]
@@ -2362,6 +2379,9 @@ impl Params {
                 path: path.display().to_string(),
                 reason: "bus.imu_profile=qinmo requires native Feetech servos and imu_protocol=auto or feetech".into(),
             });
+        }
+        if !self.safety.handback_rate_rad_s.is_finite() || self.safety.handback_rate_rad_s <= 0.0 {
+            return Err(ParamsError::HandbackRate { path: path.display().to_string(), got: self.safety.handback_rate_rad_s });
         }
         if self.control.hz == 0 || self.control.hz > 1000 {
             return Err(ParamsError::Rate {

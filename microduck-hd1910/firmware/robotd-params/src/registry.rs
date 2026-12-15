@@ -309,6 +309,11 @@ pub const REGISTRY: &[Entry] = &[
         "How long past the threshold before the fall verdict holds",
     ),
     entry(
+        "safety.handback_rate_rad_s",
+        Kind::Float,
+        "Maximum custom-to-builtin handback speed in radians per second",
+    ),
+    entry(
         "safety.deadman_ms",
         Kind::Integer,
         "Intent age past which velocity is zeroed",

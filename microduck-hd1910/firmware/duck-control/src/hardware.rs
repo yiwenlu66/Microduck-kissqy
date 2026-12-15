@@ -28,6 +28,9 @@ impl RobotIo for HardwareIo {
     fn write(&mut self, targets: &JointTargets) -> Result<()> {
         self.inner_mut().write(targets)
     }
+    fn last_transmitted_targets(&self) -> Option<[f64; crate::model::NUM_JOINTS]> {
+        self.inner().last_transmitted_targets()
+    }
     fn reboot(&mut self, id: u8) -> Result<()> {
         self.inner_mut().reboot(id)
     }

@@ -903,6 +903,7 @@ pub struct ControllerHost {
     last_command: Option<Command>,
     fall_hold: Option<Command>,
     fall_restore_pending: bool,
+    handback_anchor: Option<[f64; NUM_JOINTS]>,
     last_error: Option<String>,
     /// Track `robot.stop` generation so explicit stops preempt active custom modes.
     last_stop_generation: u64,
@@ -926,6 +927,7 @@ impl ControllerHost {
             last_command: None,
             fall_hold: None,
             fall_restore_pending: false,
+            handback_anchor: None,
             last_error: None,
             last_stop_generation: initial_stop_generation,
             last_enabled: initial_enabled,
@@ -1151,11 +1153,33 @@ impl ControllerHost {
         false
     }
 
+    /// Bound normal goals from the last successfully transmitted custom goal.
+    pub fn limit_handback(&self, targets: [f64; NUM_JOINTS], max_step: f64) -> ([f64; NUM_JOINTS], bool) {
+        let Some(anchor) = self.handback_anchor else { return (targets, true); };
+        if targets.iter().any(|value| !value.is_finite()) { return (anchor, false); }
+        let mut limited = false;
+        let result = std::array::from_fn(|i| {
+            let delta = targets[i] - anchor[i];
+            if delta.abs() > max_step { limited = true; }
+            anchor[i] + delta.clamp(-max_step, max_step)
+        });
+        (result, !limited)
+    }
+
+    pub fn on_handback_write(&mut self, transmitted: Option<[f64; NUM_JOINTS]>, complete: bool) {
+        if self.handback_anchor.is_some() {
+            self.handback_anchor = if complete { None } else { transmitted };
+        }
+    }
+
     fn exit_to_builtin<T: RobotIo>(
         &mut self,
         safety: &mut Safety<T>,
         plane: &ControlPlane,
     ) {
+        if self.custom_active {
+            self.handback_anchor = if safety.confirmed_torque() == Some(false) { None } else { safety.last_transmitted_targets() };
+        }
         self.manager.limp();
         self.external_bus.lock().unwrap().invalidate_all();
         plane.bump_generation();
@@ -1196,6 +1220,7 @@ impl ControllerHost {
         }
         match safety.confirmed_torque() {
             Some(false) => {
+                self.handback_anchor = None;
                 self.needs_gain_restore = false;
                 self.gains_dirty = false;
                 return;
@@ -1512,6 +1537,7 @@ impl ControllerHost {
                 self.last_command = None;
                 self.fall_hold = None;
                 self.fall_restore_pending = false;
+                self.handback_anchor = None;
                 self.gains_dirty = false;
                 self.needs_gain_restore = false;
                 safety.reset_custom_slew(None);
@@ -1552,6 +1578,7 @@ impl ControllerHost {
                 self.external_bus.lock().unwrap().invalidate_all();
                 safety.reset_custom_slew(Some(state.sensors.positions));
                 self.custom_active = true;
+                self.handback_anchor = None;
                 self.gains_dirty = true;
                 self.needs_gain_restore = false;
                 self.static_owned_mask = ALL_JOINTS_MASK;
@@ -1587,6 +1614,7 @@ impl ControllerHost {
                 }
                 safety.reset_custom_slew(Some(state.sensors.positions));
                 self.custom_active = true;
+                self.handback_anchor = None;
                 self.gains_dirty = true;
                 self.needs_gain_restore = false;
                 self.static_owned_mask = 0;
@@ -1624,6 +1652,7 @@ impl ControllerHost {
                 }
                 safety.reset_custom_slew(Some(state.sensors.positions));
                 self.custom_active = true;
+                self.handback_anchor = None;
                 self.gains_dirty = true;
                 self.needs_gain_restore = false;
                 self.static_owned_mask = owned_mask & ALL_JOINTS_MASK;

@@ -2153,6 +2153,7 @@ pub struct FeetechIo {
     latest_joints: Vec<FeetechJointDiagnostic>,
     torque_enabled: bool,
     command_enabled: bool,
+    last_transmitted_targets: Option<[f64; NUM_JOINTS]>,
     torque_state_confirmed: Option<bool>,
     command_clamps_total: u64,
     gain_notice_logged: bool,
@@ -2270,6 +2271,7 @@ impl FeetechIo {
             latest_joints: Vec::new(),
             torque_enabled: false,
             command_enabled: false,
+            last_transmitted_targets: None,
             torque_state_confirmed: None,
             command_clamps_total: 0,
             gain_notice_logged: false,
@@ -2677,8 +2679,12 @@ impl RobotIo for FeetechIo {
             })
             .collect::<Result<Vec<_>>>()?;
         self.bus.signed_positions(&rows)?;
+        self.last_transmitted_targets = Some(std::array::from_fn(|i| self.calibration.joints[i].position_rad(rows[i].1)));
         self.command_clamps_total = self.command_clamps_total.saturating_add(clamps);
         Ok(())
+    }
+    fn last_transmitted_targets(&self) -> Option<[f64; NUM_JOINTS]> {
+        self.last_transmitted_targets
     }
     fn set_gain(&mut self, _kp: u16) -> Result<()> {
         // XL330 gains are not a portable unit. Retain the configured HD1910
