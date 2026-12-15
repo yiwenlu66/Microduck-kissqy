@@ -10,10 +10,11 @@ def body(r):
     while time.monotonic() - t0 < .48:
         s = r.sample()
     elapsed = time.monotonic() - t0
-    r.note('mid-HOME before limp', tick=s.tick, elapsed_s=elapsed, flags=s.flags, ready=s.ready, torque_on=s.torque_on)
     require(.45 <= elapsed <= .60 and s.torque_on and not s.ready, 'not ~0.5 s into active HOME')
     result = accepted(r.client.set_mode('limp'))
-    r.note('setMode limp', completion_s=time.monotonic()-t0, **result)
+    completed = time.monotonic() - t0
+    r.note('mid-HOME before limp', tick=s.tick, elapsed_s=elapsed, flags=s.flags, ready=s.ready, torque_on=s.torque_on)
+    r.note('setMode limp', completion_s=completed, **result)
     require(result['mode'] == 'limp', 'limp not confirmed by synchronous RPC')
     r.check_limp(3.05)
     r.compliance()
