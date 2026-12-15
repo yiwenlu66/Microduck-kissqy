@@ -196,7 +196,7 @@ class Client:
         *,
         plugin_path: str | None = None,
         plugin_budget_us: int | None = None,
-        max_step_rad: float | None = None,
+        max_rate_rad_s: float | None = None,
         sync_mode: str | None = None,
         lockstep_deadline_us: int | None = None,
     ) -> dict[str, Any]:
@@ -205,8 +205,8 @@ class Client:
             params["plugin_path"] = plugin_path
         if plugin_budget_us is not None:
             params["plugin_budget_us"] = int(plugin_budget_us)
-        if max_step_rad is not None:
-            params["max_step_rad"] = float(max_step_rad)
+        if max_rate_rad_s is not None:
+            params["max_rate_rad_s"] = float(max_rate_rad_s)
         if sync_mode is not None:
             params["sync_mode"] = sync_mode
         if lockstep_deadline_us is not None:

@@ -2283,7 +2283,7 @@ pub enum ParamsError {
         #[source]
         source: toml::de::Error,
     },
-    #[error("{path}: control.hz must be between 1 and 1000, got {got}")]
+    #[error("{path}: control.hz must be one of 50, 100, 150, 200, got {got}")]
     Rate { path: String, got: u32 },
     #[error(
         "{path}: media.bitrate must be between {min} and {max} bits per second, got {got} — \
@@ -2383,7 +2383,7 @@ impl Params {
         if !self.safety.handback_rate_rad_s.is_finite() || self.safety.handback_rate_rad_s <= 0.0 {
             return Err(ParamsError::HandbackRate { path: path.display().to_string(), got: self.safety.handback_rate_rad_s });
         }
-        if self.control.hz == 0 || self.control.hz > 1000 {
+        if ![50, 100, 150, 200].contains(&self.control.hz) {
             return Err(ParamsError::Rate {
                 path: path.display().to_string(),
                 got: self.control.hz,
@@ -3802,7 +3802,7 @@ mod tests {
     #[test]
     fn an_impossible_rate_is_rejected_at_startup() {
         let dir = tempfile::tempdir().unwrap();
-        for hz in ["0", "5000"] {
+        for hz in ["0", "75", "125", "500", "5000"] {
             let path = write(dir.path(), &format!("[control]\nhz = {hz}\n"));
             assert!(Params::load(&path, true).is_err(), "hz = {hz} was accepted");
         }

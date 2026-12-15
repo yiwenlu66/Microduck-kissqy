@@ -5,6 +5,12 @@ use crate::io::Sensors;
 use crate::model::NUM_JOINTS;
 use std::time::Duration;
 
+/// Measured tick duration for velocity bounds: reject timer jitter amplification
+/// below 1 ms and cap a stalled tick at 50 ms of allowed target travel.
+pub fn bounded_dt(dt: Duration) -> Duration {
+    dt.clamp(Duration::from_millis(1), Duration::from_millis(50))
+}
+
 /// HD-1910 RAM register values, not SI PID coefficients.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Gains {
@@ -88,22 +94,22 @@ pub struct Manager {
     active: Option<Box<dyn Controller + Send>>,
     output: Option<Command>,
     first_frame: bool,
-    max_step_rad: f64,
+    max_rate_rad_s: f64,
 }
 
 impl Manager {
-    /// `max_step_rad` bounds each successive requested position, independently
+    /// `max_rate_rad_s` bounds physical target velocity, independently
     /// of controller output. It must be positive and finite.
-    pub fn new(max_step_rad: f64) -> Result<Self, &'static str> {
-        if !max_step_rad.is_finite() || max_step_rad <= 0.0 {
-            return Err("max_step_rad must be positive and finite");
+    pub fn new(max_rate_rad_s: f64) -> Result<Self, &'static str> {
+        if !max_rate_rad_s.is_finite() || max_rate_rad_s <= 0.0 {
+            return Err("max_rate_rad_s must be positive and finite");
         }
         Ok(Self {
             mode: Mode::Limp,
             active: None,
             output: None,
             first_frame: false,
-            max_step_rad,
+            max_rate_rad_s,
         })
     }
 
@@ -184,9 +190,10 @@ impl Manager {
         let mut previous = self
             .output
             .expect("active controller has a captured output");
+        let max_step = self.max_rate_rad_s * bounded_dt(state.dt).as_secs_f64();
         for (last, next) in previous.joints.iter_mut().zip(requested.joints) {
             last.position_rad += (next.position_rad - last.position_rad)
-                .clamp(-self.max_step_rad, self.max_step_rad);
+                .clamp(-max_step, max_step);
             last.gains = next.gains;
         }
         self.output = Some(previous);
@@ -232,8 +239,22 @@ mod tests {
         }
     }
     #[test]
+    fn manager_velocity_uses_measured_dt_at_50_and_100_hz() {
+        for hz in [50, 100] {
+            let mut m = Manager::new(0.5).unwrap();
+            let mut observation = state(0.0);
+            observation.dt = Duration::from_secs_f64(1.0 / hz as f64);
+            m.select(Mode::Plugin, Box::new(Fixed(2.0)), &observation).unwrap();
+            m.step(&observation).unwrap();
+            for _ in 0..hz { m.step(&observation).unwrap(); }
+            assert!((m.output.unwrap().joints[0].position_rad - 0.5).abs() < 1e-9);
+        }
+        assert_eq!(bounded_dt(Duration::ZERO), Duration::from_millis(1));
+        assert_eq!(bounded_dt(Duration::from_secs(5)), Duration::from_millis(50));
+    }
+    #[test]
     fn switch_starts_measured_then_slews() {
-        let mut m = Manager::new(0.1).unwrap();
+        let mut m = Manager::new(5.0).unwrap();
         m.select(Mode::Plugin, Box::new(Fixed(1.0)), &state(0.2))
             .unwrap();
         assert_eq!(
@@ -250,7 +271,7 @@ mod tests {
     }
     #[test]
     fn invalid_controller_output_holds_measured_then_limp_has_no_command() {
-        let mut m = Manager::new(0.1).unwrap();
+        let mut m = Manager::new(5.0).unwrap();
         m.select(Mode::Plugin, Box::new(Fixed(f64::NAN)), &state(0.2))
             .unwrap();
         m.step(&state(0.2)).unwrap();
@@ -265,7 +286,7 @@ mod tests {
     }
     #[test]
     fn failed_hold_preempts_controller_and_enters_limp() {
-        let mut m = Manager::new(0.1).unwrap();
+        let mut m = Manager::new(5.0).unwrap();
         m.select(Mode::Plugin, Box::new(Fixed(1.0)), &state(0.2))
             .unwrap();
         let mut bad = state(0.2);
@@ -278,7 +299,7 @@ mod tests {
     fn rejects_unknown_gains_and_invalid_limit() {
         let mut s = state(0.0);
         s.confirmed_gains[3].kp = 0;
-        let mut m = Manager::new(0.1).unwrap();
+        let mut m = Manager::new(5.0).unwrap();
         assert!(m.select(Mode::Plugin, Box::new(Fixed(0.0)), &s).is_err());
         assert_eq!(m.mode(), Mode::Limp);
         assert!(Manager::new(f64::NAN).is_err());

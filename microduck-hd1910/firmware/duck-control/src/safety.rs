@@ -47,9 +47,8 @@ use crate::obs::Command;
 pub const ACTUATOR_MIN: f64 = -std::f64::consts::PI;
 pub const ACTUATOR_MAX: f64 = std::f64::consts::PI;
 
-/// Default maximum per-tick position step for custom controllers (rad/tick).
-/// At 50 Hz, 0.25 rad/tick is 12.5 rad/s; custom modes can tighten this, never loosen.
-pub const DEFAULT_CUSTOM_MAX_STEP_RAD: f64 = 0.25;
+/// Maximum physical target velocity; custom modes can tighten, never loosen.
+pub const DEFAULT_CUSTOM_MAX_RATE_RAD_S: f64 = 12.5;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SafetyConfig {
@@ -176,8 +175,8 @@ pub struct Safety<T: RobotIo> {
     /// Unused by upstream `apply()` so default mode is byte-for-byte unchanged.
     custom_last_applied: Option<[f64; NUM_JOINTS]>,
     last_transmitted: Option<[f64; NUM_JOINTS]>,
-    /// Per-tick target slew ceiling for custom modes (rad/tick).
-    custom_max_step_rad: f64,
+    /// Physical target velocity ceiling for custom modes (rad/s).
+    custom_max_rate_rad_s: f64,
 }
 
 impl<T: RobotIo> Safety<T> {
@@ -193,21 +192,21 @@ impl<T: RobotIo> Safety<T> {
             deadman_armed: false,
             custom_last_applied: None,
             last_transmitted: None,
-            custom_max_step_rad: DEFAULT_CUSTOM_MAX_STEP_RAD,
+            custom_max_rate_rad_s: DEFAULT_CUSTOM_MAX_RATE_RAD_S,
         }
     }
 
-    /// Configure the custom-mode per-tick target slew ceiling (rad/tick).
-    pub fn set_custom_max_step_rad(&mut self, max_step_rad: f64) -> Result<(), &'static str> {
-        if !max_step_rad.is_finite() || max_step_rad <= 0.0 {
-            return Err("custom_max_step_rad must be positive and finite");
+    /// Configure the custom-mode physical velocity ceiling (rad/s).
+    pub fn set_custom_max_rate_rad_s(&mut self, max_rate_rad_s: f64) -> Result<(), &'static str> {
+        if !max_rate_rad_s.is_finite() || max_rate_rad_s <= 0.0 {
+            return Err("custom_max_rate_rad_s must be positive and finite");
         }
-        self.custom_max_step_rad = max_step_rad;
+        self.custom_max_rate_rad_s = max_rate_rad_s;
         Ok(())
     }
 
-    pub fn custom_max_step_rad(&self) -> f64 {
-        self.custom_max_step_rad
+    pub fn custom_max_rate_rad_s(&self) -> f64 {
+        self.custom_max_rate_rad_s
     }
 
     /// Anchor (on custom handoff) or clear (on custom exit) the custom slew filter.
@@ -518,6 +517,7 @@ impl<T: RobotIo> Safety<T> {
     pub fn apply_custom(
         &mut self,
         command: crate::controller::Command,
+        dt: Duration,
         hold: [f64; NUM_JOINTS],
         running_gain: u16,
     ) -> Result<Applied, IoError> {
@@ -553,7 +553,7 @@ impl<T: RobotIo> Safety<T> {
         // Target slew limit (custom modes only).
         let mut slewed_any = false;
         if let Some(prev) = self.custom_last_applied {
-            let max_step = self.custom_max_step_rad;
+            let max_step = self.custom_max_rate_rad_s * crate::controller::bounded_dt(dt).as_secs_f64();
             for (target, last) in targets.iter_mut().zip(prev) {
                 let bounded = last + (*target - last).clamp(-max_step, max_step);
                 if (bounded - *target).abs() > 0.0 {
@@ -567,7 +567,7 @@ impl<T: RobotIo> Safety<T> {
             if LimitRuns::worth_logging(self.runs.slew) {
                 tracing::warn!(
                     tripped = self.runs.slew,
-                    max_step_rad = self.custom_max_step_rad,
+                    max_rate_rad_s = self.custom_max_rate_rad_s,
                     "custom targets slew-limited"
                 );
             }
@@ -1078,16 +1078,16 @@ mod tests {
                 gains,
             }; NUM_JOINTS],
         };
-        s.apply_custom(command, DEFAULT_POSITION, gain()).unwrap();
+        s.apply_custom(command, Duration::from_millis(20), DEFAULT_POSITION, gain()).unwrap();
         assert_eq!(s.io().joint_gain_rows_written, NUM_JOINTS);
         assert_eq!(s.io().last_written.unwrap().positions[0], ACTUATOR_MAX);
-        s.apply_custom(command, DEFAULT_POSITION, gain()).unwrap();
+        s.apply_custom(command, Duration::from_millis(20), DEFAULT_POSITION, gain()).unwrap();
         assert_eq!(s.io().joint_gain_rows_written, NUM_JOINTS);
         command.joints[3].gains.kp = 6;
-        s.apply_custom(command, DEFAULT_POSITION, gain()).unwrap();
+        s.apply_custom(command, Duration::from_millis(20), DEFAULT_POSITION, gain()).unwrap();
         assert_eq!(s.io().joint_gain_rows_written, NUM_JOINTS + 1);
         command.joints[0].position_rad = f64::NAN;
-        assert!(s.apply_custom(command, DEFAULT_POSITION, gain()).is_err());
+        assert!(s.apply_custom(command, Duration::from_millis(20), DEFAULT_POSITION, gain()).is_err());
         assert_eq!(s.io().joint_gain_rows_written, NUM_JOINTS + 1);
         s.restore_joint_gains().unwrap();
         assert_eq!(
@@ -1097,10 +1097,28 @@ mod tests {
     }
 
     #[test]
+    fn custom_velocity_is_physical_not_per_tick() {
+        use crate::controller::{Command, JointCommand, Gains};
+        let ramp = |hz: u32| {
+            let mut s = safety();
+            s.set_custom_max_rate_rad_s(0.5).unwrap();
+            s.reset_custom_slew(Some([0.0; NUM_JOINTS]));
+            let cmd = Command { joints: [JointCommand { position_rad: 2.0,
+                gains: Gains { kp: 5, kd: 0, torque_limit: 1000 } }; NUM_JOINTS] };
+            for _ in 0..hz {
+                s.apply_custom(cmd, Duration::from_secs_f64(1.0 / hz as f64), [0.0; NUM_JOINTS], gain()).unwrap();
+            }
+            s.io().last_written.unwrap().positions[0]
+        };
+        assert!((ramp(50) - 0.5).abs() < 1e-9);
+        assert!((ramp(100) - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
     fn custom_slew_and_fall_gate_protect_custom_modes_without_affecting_builtin_apply() {
         use crate::controller::{Command as JointCommand, Gains, JointCommand as Joint};
         let mut s = safety();
-        s.set_custom_max_step_rad(0.1).unwrap();
+        s.set_custom_max_rate_rad_s(5.0).unwrap();
         s.reset_custom_slew(Some([0.0; NUM_JOINTS]));
         let gains = Gains {
             kp: 5,
@@ -1113,13 +1131,13 @@ mod tests {
                 gains,
             }; NUM_JOINTS],
         };
-        let applied = s.apply_custom(cmd, [0.0; NUM_JOINTS], gain()).unwrap();
+        let applied = s.apply_custom(cmd, Duration::from_millis(20), [0.0; NUM_JOINTS], gain()).unwrap();
         assert!(applied.limited_by(Limit::Slew));
         assert!((s.io().last_written.unwrap().positions[0] - 0.1).abs() < 1e-12);
         assert!((s.last_custom_targets().unwrap()[0] - 0.1).abs() < 1e-12);
 
         // Next tick advances by another 0.1 rad.
-        let applied = s.apply_custom(cmd, [0.0; NUM_JOINTS], gain()).unwrap();
+        let applied = s.apply_custom(cmd, Duration::from_millis(20), [0.0; NUM_JOINTS], gain()).unwrap();
         assert!(applied.limited_by(Limit::Slew));
         assert!((s.io().last_written.unwrap().positions[0] - 0.2).abs() < 1e-12);
 
@@ -1139,7 +1157,7 @@ mod tests {
         cmd.joints[0].gains.kp = 12;
         cmd.joints[0].position_rad = 1.0;
         let hold = [0.2; NUM_JOINTS];
-        let applied = s.apply_custom(cmd, hold, gain()).unwrap();
+        let applied = s.apply_custom(cmd, Duration::from_millis(20), hold, gain()).unwrap();
         assert!(applied.limited_by(Limit::Fall));
         assert_eq!(s.io().joint_gain_rows_written, writes_before);
         assert!((s.io().last_written.unwrap().positions[0] - 0.2).abs() < 1e-12);

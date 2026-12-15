@@ -23,6 +23,7 @@ mod chorale;
 mod communication_stats;
 mod control;
 mod controller_host;
+mod policy_clock;
 mod feetech_commissioning;
 mod feetech_read_only;
 mod home_start;
@@ -1319,6 +1320,11 @@ fn spawn_control_thread(
     intents: Arc<Intents>,
     poweroff: PowerOff,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
+    if !args.fake && args.sim.is_none() && params.bus.protocol == params::BusProtocol::Feetech
+        && params.control.hz > 100 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+            "Feetech full-read backend supports only 50 or 100 Hz (maximum 100 Hz)"));
+    }
     let period = params.period();
     let fake = args.fake;
     let sim = args.sim.clone();
@@ -2402,12 +2408,9 @@ async fn control_loop<T: RobotIo>(
     // robot goes home first, and the swap happens there.
     let mut pending_swap: Option<PendingSwap> = None;
 
-    // Command smoothing, per the prototype: `cmd += α × (target − cmd)` at the tick rate.
-    // A stick snap becomes a ramp the gait can follow; the state lives here because it is
-    // per-tick, which the intent slots must not be.
-    let mut dt = period.as_secs_f64();
-    let mut policy_decim: u64 = ((1.0 / dt) / 50.0).round().max(1.0) as u64;
-    let mut policy_decim_counter: u64 = 0;
+    // Command smoothing stays at the trained 50 Hz policy rate, not the motor rate.
+    let mut policy_clock = policy_clock::PolicyClock::default();
+    let mut previous_tick = None;
     let mut cached_builtin_step: Option<([f64; NUM_JOINTS], u16, bool, std::borrow::Cow<'static, str>)> =
         None;
     let cmd_alpha = params.control.cmd_alpha.clamp(0.0, 1.0);
@@ -2563,6 +2566,10 @@ async fn control_loop<T: RobotIo>(
     while !state.shutdown.load(Ordering::Relaxed) {
         ticker.tick().await;
         let tick_start = Instant::now();
+        let measured_dt = duck_control::controller::bounded_dt(previous_tick
+            .map_or(period, |at| tick_start.saturating_duration_since(at)));
+        previous_tick = Some(tick_start);
+        let policy_due = policy_clock.due(tick_start, period);
 
         let read_at = proto::clock::monotonic_ns();
         let (mut fresh, mut read_error) = match safety.read() {
@@ -3442,18 +3449,20 @@ async fn control_loop<T: RobotIo>(
         if in_limp_fall {
             twist_ema = [0.0; 3];
         }
-        for (ema, target) in twist_ema.iter_mut().zip(twist_target) {
-            slew(ema, target, cmd_alpha);
-        }
-        for (ema, target) in head_ema.iter_mut().zip(gated.head) {
-            slew(ema, target, head_alpha);
-        }
-        if snapshot.pose.active {
-            for (ema, target) in body_ema.iter_mut().zip(snapshot.pose.body) {
+        if policy_due {
+            for (ema, target) in twist_ema.iter_mut().zip(twist_target) {
                 slew(ema, target, cmd_alpha);
             }
-        } else {
-            body_ema = [0.0; 3];
+            for (ema, target) in head_ema.iter_mut().zip(gated.head) {
+                slew(ema, target, head_alpha);
+            }
+            if snapshot.pose.active {
+                for (ema, target) in body_ema.iter_mut().zip(snapshot.pose.body) {
+                    slew(ema, target, cmd_alpha);
+                }
+            } else {
+                body_ema = [0.0; 3];
+            }
         }
         let command = PolicyCommand {
             twist: twist_ema,
@@ -3734,7 +3743,7 @@ async fn control_loop<T: RobotIo>(
             imu_warm,
             fallen: safety.fallen(),
             tick: state.ticks.load(Ordering::Relaxed) + 1,
-            dt: period,
+            dt: measured_dt,
         };
         let force_limp = matches!(power_request, Some(intents::PowerRequest::Relax))
             || rebooting
@@ -3781,14 +3790,10 @@ async fn control_loop<T: RobotIo>(
         }
         if let Some(new_period) = drain.new_period {
             period = new_period;
-            dt = period.as_secs_f64();
             ticker = control_ticker(period);
             state
                 .period_us
                 .store(period.as_micros().max(1) as u64, Ordering::Relaxed);
-            policy_decim = ((1.0 / dt) / 50.0).round().max(1.0) as u64;
-            policy_decim_counter = 0;
-            cached_builtin_step = None;
             window_start = Instant::now();
             window_ticks = 0;
         }
@@ -3870,7 +3875,6 @@ async fn control_loop<T: RobotIo>(
         was_driving = driving;
         if !driving {
             roller_heading.reset();
-            policy_decim_counter = 0;
             cached_builtin_step = None;
         }
 
@@ -3924,10 +3928,7 @@ async fn control_loop<T: RobotIo>(
                     LimpFall::Idle => unreachable!("in_limp_fall excludes Idle"),
                 },
                 (true, Some(sensors)) => {
-                    let run_inference = policy_decim <= 1
-                        || policy_decim_counter.is_multiple_of(policy_decim)
-                        || cached_builtin_step.is_none();
-                    policy_decim_counter = policy_decim_counter.wrapping_add(1);
+                    let run_inference = policy_due || cached_builtin_step.is_none();
                     if run_inference {
                         let controller = controller.as_mut().expect("driving implies a controller");
                         let adapted = if policy_cfg.mode == Mode::Roller {
@@ -3941,7 +3942,7 @@ async fn control_loop<T: RobotIo>(
                             roller_heading.reset();
                             command
                         };
-                        let policy_dt = dt * policy_decim as f64;
+                        let policy_dt = 0.02;
                         let out = match controller.step(
                             sensors,
                             &adapted,
@@ -3961,9 +3962,7 @@ async fn control_loop<T: RobotIo>(
                                 (hold, policy_cfg.gain, false, "held".into())
                             }
                         };
-                        if policy_decim > 1 {
-                            cached_builtin_step = Some(out.clone());
-                        }
+                        cached_builtin_step = Some(out.clone());
                         out
                     } else {
                         cached_builtin_step
@@ -4203,7 +4202,7 @@ async fn control_loop<T: RobotIo>(
         }
         let mut handback_complete = false;
         if !custom_mode {
-            let step = params.safety.handback_rate_rad_s * period.as_secs_f64();
+            let step = params.safety.handback_rate_rad_s * measured_dt.as_secs_f64();
             // HD1910 goals round to a 4096-count revolution. Reserve half a
             // count so wire-level deltas cannot round above the requested rate.
             let step = if feetech { (step - std::f64::consts::TAU / 8192.0 - 1e-12).max(0.0) } else { step };
@@ -4215,7 +4214,7 @@ async fn control_loop<T: RobotIo>(
                 let result = if fall_pending && !loop_gates.fallen {
                     safety.apply(targets, targets, gain)
                 } else {
-                    safety.apply_custom(cmd, if loop_gates.fallen { targets } else { hold }, gain)
+                    safety.apply_custom(cmd, measured_dt, if loop_gates.fallen { targets } else { hold }, gain)
                 };
                 match result {
                     Ok(applied) => {
@@ -5247,7 +5246,7 @@ async fn handle_controller_rpc(
                         None => Ok(None),
                     };
                     sync.map(|sync_mode| controller_host::ModeRequest::External {
-                        max_step_rad: parsed.max_step_rad,
+                        max_rate_rad_s: parsed.max_rate_rad_s,
                         sync_mode,
                     })
                 }
@@ -5269,7 +5268,7 @@ async fn handle_controller_rpc(
                                 mode: duck_control::controller::Mode::Plugin,
                                 controller: Box::new(plugin),
                                 owned_mask: controller_host::ALL_JOINTS_MASK,
-                                max_step_rad: parsed.max_step_rad,
+                                max_rate_rad_s: parsed.max_rate_rad_s,
                             }),
                             Ok(Err(e)) => Err(format!("plugin load failed: {e}")),
                             Err(e) => Err(format!("plugin loader task failed: {e}")),
@@ -11825,12 +11824,12 @@ mod controller_wiring_tests {
         assert!(state.homed.load(Ordering::Relaxed));
         state.controller_plane.set_mode(controller_host::ModeRequest::Custom {
             mode: CtrlMode::External, controller: Box::new(FixedJointTarget { target: 0.6, mouth_target: 0.0, kp: 8 }),
-            owned_mask: controller_host::ALL_JOINTS_MASK, max_step_rad: Some(0.1),
+            owned_mask: controller_host::ALL_JOINTS_MASK, max_rate_rad_s: Some(5.0),
         }).await.unwrap();
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!((io.lock().unwrap().last_written.unwrap().positions[0] - 0.6).abs() < 1e-6);
         fail.store(true, Ordering::SeqCst);
-        let rejected = state.controller_plane.set_mode(controller_host::ModeRequest::External { max_step_rad: Some(0.1), sync_mode: None }).await;
+        let rejected = state.controller_plane.set_mode(controller_host::ModeRequest::External { max_rate_rad_s: Some(5.0), sync_mode: None }).await;
         assert!(rejected.is_err());
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(state.controller_plane.status().mode, CtrlMode::External);
@@ -11897,7 +11896,7 @@ mod controller_wiring_tests {
                     kp: 12,
                 }),
                 owned_mask: controller_host::ALL_JOINTS_MASK,
-                max_step_rad: Some(0.1),
+                max_rate_rad_s: Some(5.0),
             })
             .await
             .expect("custom mode should enter when ready");
@@ -11957,7 +11956,7 @@ mod controller_wiring_tests {
                     kp: 14,
                 }),
                 owned_mask: controller_host::ALL_JOINTS_MASK,
-                max_step_rad: None,
+                max_rate_rad_s: None,
             })
             .await
             .unwrap();
@@ -11989,7 +11988,7 @@ mod controller_wiring_tests {
         assert!(state.homed.load(Ordering::Relaxed));
         state.controller_plane.set_mode(controller_host::ModeRequest::Custom {
             mode: CtrlMode::External, controller: Box::new(FixedJointTarget { target: 0.6, mouth_target: 0.0, kp: 8 }),
-            owned_mask: controller_host::ALL_JOINTS_MASK, max_step_rad: Some(0.1),
+            owned_mask: controller_host::ALL_JOINTS_MASK, max_rate_rad_s: Some(5.0),
         }).await.unwrap();
         tokio::time::sleep(Duration::from_millis(150)).await;
         let before = io.lock().unwrap().last_written.unwrap().positions[0];
@@ -12047,7 +12046,7 @@ mod controller_wiring_tests {
                     kp: 15,
                 }),
                 owned_mask: controller_host::ALL_JOINTS_MASK,
-                max_step_rad: Some(0.05),
+                max_rate_rad_s: Some(2.5),
             })
             .await
             .unwrap();
@@ -12159,7 +12158,7 @@ mod controller_wiring_tests {
         let mode_st = state
             .controller_plane
             .set_mode(controller_host::ModeRequest::External {
-                max_step_rad: Some(0.2),
+                max_rate_rad_s: Some(10.0),
                 sync_mode: None,
             })
             .await

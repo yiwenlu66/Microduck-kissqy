@@ -18,7 +18,7 @@ use duck_control::controller::{Command, Controller, Gains, JointCommand, Manager
 use duck_control::io::{RobotIo, Sensors};
 use duck_control::lease::{LeaseBook, Token};
 use duck_control::model::NUM_JOINTS;
-use duck_control::safety::{DEFAULT_CUSTOM_MAX_STEP_RAD, Safety};
+use duck_control::safety::{DEFAULT_CUSTOM_MAX_RATE_RAD_S, Safety};
 use duck_ipc_proto as proto;
 use tokio::sync::{mpsc, oneshot};
 
@@ -102,7 +102,7 @@ pub enum ModeRequest {
     Hold,
     BuiltinPolicy,
     External {
-        max_step_rad: Option<f64>,
+        max_rate_rad_s: Option<f64>,
         sync_mode: Option<SyncMode>,
     },
     /// Inject a ready-to-run controller implementation (plugin or test harness).
@@ -111,7 +111,7 @@ pub enum ModeRequest {
         mode: Mode,
         controller: Box<dyn Controller + Send>,
         owned_mask: u32,
-        max_step_rad: Option<f64>,
+        max_rate_rad_s: Option<f64>,
     },
 }
 
@@ -915,7 +915,7 @@ impl ControllerHost {
     pub fn new(plane: &ControlPlane, initial_stop_generation: u64, initial_enabled: bool) -> Self {
         Self {
             rx: plane.take_receiver(),
-            manager: Manager::new(DEFAULT_CUSTOM_MAX_STEP_RAD)
+            manager: Manager::new(DEFAULT_CUSTOM_MAX_RATE_RAD_S)
                 .expect("default custom slew limit is valid"),
             external_bus: Arc::new(Mutex::new(ExternalBus::new(Arc::clone(plane.state_shm())))),
             recorder: None,
@@ -1318,7 +1318,7 @@ impl ControllerHost {
                     }
                 }
                 ControlRequest::SetLoopRate { params, reply } => {
-                    let (res, maybe_period) = self.handle_set_loop_rate(params, plane);
+                    let (res, maybe_period) = self.handle_set_loop_rate(params, plane, safety.feetech_control_status().is_some());
                     if let Some(p) = maybe_period {
                         outcome.new_period = Some(p);
                     }
@@ -1340,15 +1340,16 @@ impl ControllerHost {
         &mut self,
         params: proto::ControllerSetLoopRateParams,
         plane: &ControlPlane,
+        feetech: bool,
     ) -> (proto::ControllerLoopRateResult, Option<Duration>) {
         let current_hz = 1e9 / plane.state_shm().period_ns().max(1) as f64;
-        if !params.hz.is_finite() || !(10.0..=500.0).contains(&params.hz) {
+        if ![50.0, 100.0, 150.0, 200.0].contains(&params.hz) || (feetech && params.hz > 100.0) {
             return (
                 proto::ControllerLoopRateResult {
                     accepted: false,
                     hz: current_hz,
                     rt_applied: false,
-                    reason: Some("loop rate hz must be finite and in 10.0..=500.0".into()),
+                    reason: Some(if feetech { "Feetech loop rate must be 50 or 100 Hz (full-read backend maximum 100 Hz)" } else { "loop rate must be one of 50, 100, 150, 200 Hz" }.into()),
                 },
                 None,
             );
@@ -1571,7 +1572,7 @@ impl ControllerHost {
             }
             ModeRequest::Hold => {
                 let state = self.prepare_custom_handoff(safety, sensors, gates)?;
-                let mut replacement = Manager::new(safety.custom_max_step_rad()).map_err(|e| e.to_owned())?;
+                let mut replacement = Manager::new(safety.custom_max_rate_rad_s()).map_err(|e| e.to_owned())?;
                 replacement.hold(&state).map_err(|e| e.to_owned())?;
                 self.manager.limp();
                 self.manager = replacement;
@@ -1594,15 +1595,15 @@ impl ControllerHost {
                 })
             }
             ModeRequest::External {
-                max_step_rad,
+                max_rate_rad_s,
                 sync_mode,
             } => {
-                let limit = max_step_rad.unwrap_or_else(|| safety.custom_max_step_rad());
+                let limit = max_rate_rad_s.unwrap_or_else(|| safety.custom_max_rate_rad_s());
                 if !limit.is_finite() || limit <= 0.0 {
-                    return Err("max_step_rad must be positive and finite".into());
+                    return Err("max_rate_rad_s must be positive and finite".into());
                 }
                 let state = self.prepare_custom_handoff(safety, sensors, gates)?;
-                let mut replacement = Manager::new(limit.min(safety.custom_max_step_rad())).map_err(|e| e.to_owned())?;
+                let mut replacement = Manager::new(limit.min(safety.custom_max_rate_rad_s())).map_err(|e| e.to_owned())?;
                 let ctrl = Box::new(ExternalShmController { bus: Arc::clone(&self.external_bus) });
                 replacement.select(Mode::External, ctrl, &state)?;
                 self.manager.limp();
@@ -1633,17 +1634,17 @@ impl ControllerHost {
                 mode,
                 controller,
                 owned_mask,
-                max_step_rad,
+                max_rate_rad_s,
             } => {
                 if !matches!(mode, Mode::Plugin | Mode::External) {
                     return Err("custom controller requires Plugin or External mode".into());
                 }
-                let limit = max_step_rad.unwrap_or_else(|| safety.custom_max_step_rad());
+                let limit = max_rate_rad_s.unwrap_or_else(|| safety.custom_max_rate_rad_s());
                 if !limit.is_finite() || limit <= 0.0 {
-                    return Err("max_step_rad must be positive and finite".into());
+                    return Err("max_rate_rad_s must be positive and finite".into());
                 }
                 let state = self.prepare_custom_handoff(safety, sensors, gates)?;
-                let mut replacement = Manager::new(limit.min(safety.custom_max_step_rad())).map_err(|e| e.to_owned())?;
+                let mut replacement = Manager::new(limit.min(safety.custom_max_rate_rad_s())).map_err(|e| e.to_owned())?;
                 replacement.select(mode, controller, &state)?;
                 self.manager.limp();
                 self.manager = replacement;

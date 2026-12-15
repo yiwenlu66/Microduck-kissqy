@@ -157,6 +157,11 @@ def run_fake_suite(robotd_bin: Path) -> None:
             assert layout["state_size"] == 768 and layout["cmd_size"] == 320
             c1.open_state()
 
+            for hz in (75, 125, 500):
+                assert not c1.set_loop_rate(hz)["accepted"], hz
+            for hz in (50, 100, 150, 200, 50):
+                assert c1.set_loop_rate(hz)["accepted"], hz
+
             # Torque-off: SHM state streams, but setMode(external) is refused.
             snap = c1.wait_next_tick(0)
             assert not snap.ready and not snap.torque_on
@@ -224,7 +229,7 @@ def run_fake_suite(robotd_bin: Path) -> None:
             # A second lease's short age must not invalidate the first lease.
             with c1.claim(mask=1, ttl_ticks=100, max_age_ticks=30) as a, \
                  c2.claim(mask=2, ttl_ticks=30, max_age_ticks=1):
-                assert c1.set_mode("external", max_step_rad=0.05)["accepted"]
+                assert c1.set_mode("external", max_rate_rad_s=2.5)["accepted"]
                 snap = c1.wait_next_tick(snap.tick)
                 goal = list(snap.positions_rad)
                 goal[0] += 0.3
@@ -236,7 +241,7 @@ def run_fake_suite(robotd_bin: Path) -> None:
 
             # A newly sequenced frame must still be fresh at publication.
             with c1.claim(mask=1, ttl_ticks=100, max_age_ticks=30) as a:
-                assert c1.set_mode("external", max_step_rad=0.2)["accepted"]
+                assert c1.set_mode("external", max_rate_rad_s=10)["accepted"]
                 time.sleep(0.08)
                 snap = c1.read_state()
                 before = snap.last_targets_rad[0]
@@ -256,7 +261,7 @@ def run_fake_suite(robotd_bin: Path) -> None:
 
             # An explicit production-age limit overrides the two-period default.
             with c1.claim(mask=1, ttl_ticks=100, max_age_ms=500) as a:
-                assert c1.set_mode("external", max_step_rad=0.2)["accepted"]
+                assert c1.set_mode("external", max_rate_rad_s=10)["accepted"]
                 time.sleep(0.08)
                 snap = c1.read_state()
                 goal = list(snap.positions_rad)
@@ -284,7 +289,7 @@ def run_fake_suite(robotd_bin: Path) -> None:
             lease2.release()
 
             # Enter external mode and drive joint 0 -> +0.35, joint 5 -> -0.25.
-            res = c1.set_mode("external", max_step_rad=0.2)
+            res = c1.set_mode("external", max_rate_rad_s=10)
             assert res["accepted"] and res["mode"] == "external", res
             target = list(snap.positions_rad)
             target[0] = 0.35
@@ -370,7 +375,10 @@ def run_fake_suite(robotd_bin: Path) -> None:
         if sub is not None:
             sub.close()
         stop_proc(proc)
-        shutil.rmtree(tmpdir, ignore_errors=True)
+        if sys.exc_info()[0] is None:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        else:
+            print(f"Integration failure artifacts: {tmpdir}", file=sys.stderr)
 
 
 def run_sim_suite(robotd_bin: Path, ort_path: Path, sim_python: Path, rl_dir: Path) -> None:
@@ -504,7 +512,7 @@ device = "default"
             # pitch trim at HOME stiffness, plus a gentle head nod on neck_pitch joint 5).
             hold_pose = list(snap.positions_rad)
             with client.claim(ALL_JOINTS_MASK, ttl_ticks=60, max_age_ticks=5, sync_mode="latest") as lease:
-                res = client.set_mode("external", max_step_rad=0.15)
+                res = client.set_mode("external", max_rate_rad_s=7.5)
                 assert res["accepted"] and res["mode"] == "external", res
                 snap = client.wait_next_tick(snap.tick)
                 kp = [max(1, k) for k in snap.confirmed_kp]
@@ -558,7 +566,10 @@ device = "default"
             sub.close()
         stop_proc(robot_proc)
         stop_proc(body_proc)
-        shutil.rmtree(tmpdir, ignore_errors=True)
+        if sys.exc_info()[0] is None:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        else:
+            print(f"Integration failure artifacts: {tmpdir}", file=sys.stderr)
 
 
 def run_feetech_suite(robotd_bin: Path, ort_path: Path) -> None:
@@ -684,6 +695,9 @@ device = "default"
                 time.sleep(0.05)
             assert h["healthy"] and h["imu"]["ready"], h
 
+            rejected_rate = client.set_loop_rate(150)
+            assert not rejected_rate["accepted"] and "100" in rejected_rate["reason"], rejected_rate
+
             # Torque-off smoke: SHM reads real emulated joint angles, custom mode refused.
             ctl({"op": "position", "id": 20, "rad": 0.12})
             client.open_state()
@@ -784,7 +798,7 @@ device = "default"
             enabled = client.enable(True)
             assert enabled["accepted"], enabled
             with client.claim(1 << 7, ttl_ticks=150, max_age_ticks=20) as lease:
-                assert client.set_mode("external", max_step_rad=0.1)["accepted"]
+                assert client.set_mode("external", max_rate_rad_s=5)["accepted"]
                 snap = client.read_state()
                 target = list(snap.positions_rad)
                 target[7] = 0.30
@@ -804,7 +818,7 @@ device = "default"
 
             # A rejected replacement must leave the existing external controller and gains intact.
             with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as lease:
-                assert client.set_mode("external", max_step_rad=0.1)["accepted"]
+                assert client.set_mode("external", max_rate_rad_s=5)["accepted"]
                 snap = client.read_state()
                 target = list(snap.positions_rad)
                 target[7] = 0.30
@@ -814,7 +828,7 @@ device = "default"
                 assert abs(client.read_state().positions_rad[7] - 0.30) < 0.03
                 ctl({"op": "fault", "kind": "missing", "id": 32, "opcode": 130, "address": 48, "count": 1})
                 start = time.monotonic_ns()
-                rejected = client.set_mode("external", max_step_rad=0.1)
+                rejected = client.set_mode("external", max_rate_rad_s=5)
                 assert not rejected["accepted"], rejected
                 time.sleep(0.12)
                 end = time.monotonic_ns()
@@ -826,7 +840,8 @@ device = "default"
                 assert goals and all(abs(g - 1823) <= 2 for g in goals), goals
                 gain_rows = [r for e in writes if e.get("address") == 48 for r in e["writes"] if r["id"] == 32]
                 assert all(r["data"] == [32, 3, 8, 3] for r in gain_rows), gain_rows
-                assert client.set_mode("builtin-policy")["accepted"]
+                handback = client.set_mode("builtin-policy")
+                assert handback["accepted"], handback
 
             # Hand back at most 0.5 rad/s from the last transmitted goal, with and without policy.
             for policy_enabled in (False, True):
@@ -835,7 +850,7 @@ device = "default"
                     assert client.enable(True)["accepted"]
                     time.sleep(0.2)
                 with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as lease:
-                    assert client.set_mode("external", max_step_rad=0.1)["accepted"]
+                    assert client.set_mode("external", max_rate_rad_s=5)["accepted"]
                     target = list(client.read_state().positions_rad)
                     target[7] = 0.30
                     for _ in range(25):
@@ -843,7 +858,8 @@ device = "default"
                         time.sleep(0.02)
                     assert abs(client.read_state().positions_rad[7] - 0.30) < 0.03
                     start = time.monotonic_ns()
-                    assert client.set_mode("builtin-policy")["accepted"]
+                    handback = client.set_mode("builtin-policy")
+                    assert handback["accepted"], handback
                     time.sleep(0.18)
                     end = time.monotonic_ns()
                     events = [json.loads(line) for line in wire_log.read_text().splitlines() if line.strip()]
@@ -854,7 +870,11 @@ device = "default"
                     restore = next(e for e in events if start <= e.get("monotonic_ns", 0) <= end and e.get("instruction") == "SYNC_WRITE" and e.get("address") == 48 and any(r["id"] == 32 and r["data"] == [232, 3, 5, 0] for r in e["writes"]))
                     confirmation = next(e for e in events if e.get("instruction") == "SYNC_READ" and e.get("address") == 48 and e.get("monotonic_ns", 0) > restore["monotonic_ns"])
                     assert not any(restore["monotonic_ns"] < ts < confirmation["monotonic_ns"] for ts, _ in goals), "goals resumed before gain confirmation"
-                    assert all(abs(a-b) <= 6 for a, b in zip([before] + after, after)), (policy_enabled, before, after)
+                    # Measured tick dt, not a nominal per-tick step; wire timestamps include
+                    # gain transaction latency, so allow one count / 2 ms timestamp skew.
+                    window = [pair for pair in goals if pair[0] < start][-1:] + [pair for pair in goals if pair[0] >= start]
+                    assert all(abs(b-a) * math.tau / 4096 <= 0.5 * min(0.05, (tb-ta)/1e9 + 0.002) + math.tau/4096
+                               for (ta,a), (tb,b) in zip(window, window[1:])), (policy_enabled, window)
                 if policy_enabled:
                     assert client.enable(False)["accepted"]
                     time.sleep(1.0)
@@ -862,7 +882,7 @@ device = "default"
             # A short-age disjoint lease must not shorten another owner's command lifetime.
             with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as a, \
                  client.claim(1 << 8, ttl_ticks=40, max_age_ticks=1) as b:
-                assert client.set_mode("external", max_step_rad=0.25)["accepted"]
+                assert client.set_mode("external", max_rate_rad_s=12.5)["accepted"]
                 snap = client.wait_next_tick(snap.tick)
                 target = list(snap.positions_rad)
                 target[7] = 0.3
@@ -878,11 +898,12 @@ device = "default"
                              for row in event["writes"] if row["id"] == 32]
                 # ID 32 calibration: direction -1, zero 2019; 0.3 rad is raw 1823.
                 assert len(age_goals) >= 2 and all(abs(raw - 1823) <= 2 for raw in age_goals), age_goals
-                assert client.set_mode("builtin-policy")["accepted"]
+                handback = client.set_mode("builtin-policy")
+                assert handback["accepted"], handback
 
             # An old client timestamp cannot produce either position or gain writes.
             with client.claim(1 << 7, ttl_ticks=100, max_age_ticks=20) as a:
-                assert client.set_mode("external", max_step_rad=0.25)["accepted"]
+                assert client.set_mode("external", max_rate_rad_s=12.5)["accepted"]
                 time.sleep(0.08)
                 snap = client.read_state()
                 target = list(snap.positions_rad)
@@ -900,13 +921,14 @@ device = "default"
                 assert not any(abs(row["goal_raw"] - 1628) <= 2 for event in writes
                                if event.get("address") == 42 for row in event["writes"]
                                if row["id"] == 32), writes
-                assert client.set_mode("builtin-policy")["accepted"]
+                handback = client.set_mode("builtin-policy")
+                assert handback["accepted"], handback
 
             # Claim all joints, enter external mode, and write custom gains on ONLY
             # joint 0 (ID 20: kp=12, kd=4, limit=800) and joint 2 (ID 22: kp=9, kd=2, limit=750).
             custom_start_ns = time.monotonic_ns()
             with client.claim(ALL_JOINTS_MASK, ttl_ticks=80, max_age_ticks=5) as lease:
-                res = client.set_mode("external", max_step_rad=0.15)
+                res = client.set_mode("external", max_rate_rad_s=7.5)
                 assert res["accepted"] and res["mode"] == "external", res
                 snap = client.wait_next_tick(snap.tick)
                 assert snap.confirmed_kp[0] == 5 and snap.confirmed_kd[0] == 0
@@ -953,7 +975,7 @@ device = "default"
 
             # Fall from a custom offset holds the measured pose before restoring stock gains.
             with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as lease:
-                assert client.set_mode("external", max_step_rad=0.01)["accepted"]
+                assert client.set_mode("external", max_rate_rad_s=0.5)["accepted"]
                 target = list(client.read_state().positions_rad)
                 target[7] = 0.25
                 for _ in range(40):
@@ -984,7 +1006,8 @@ device = "default"
                 while time.monotonic() < deadline and client.read_state().fallen:
                     time.sleep(0.02)
                 assert not client.read_state().fallen
-                assert client.set_mode("builtin-policy")["accepted"]
+                handback = client.set_mode("builtin-policy")
+                assert handback["accepted"], handback
 
             # A failed torque readback during HOME cannot be reported as accepted
             # or allow the HOME ramp to finish and report Ready.
@@ -1056,7 +1079,10 @@ device = "default"
             sub.close()
         stop_proc(robot_proc)
         stop_proc(emu_proc)
-        shutil.rmtree(tmpdir, ignore_errors=True)
+        if sys.exc_info()[0] is None:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        else:
+            print(f"Integration failure artifacts: {tmpdir}", file=sys.stderr)
 
 
 def main() -> None:

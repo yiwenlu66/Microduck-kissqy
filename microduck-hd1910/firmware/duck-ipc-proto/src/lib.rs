@@ -2893,7 +2893,7 @@ pub struct ControllerSetModeParams {
     #[serde(default)]
     pub plugin_budget_us: Option<u64>,
     #[serde(default)]
-    pub max_step_rad: Option<f64>,
+    pub max_rate_rad_s: Option<f64>,
     #[serde(default)]
     pub sync_mode: Option<String>,
     #[serde(default)]
