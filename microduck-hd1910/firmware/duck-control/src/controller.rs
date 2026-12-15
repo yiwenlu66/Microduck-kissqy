@@ -120,8 +120,12 @@ impl Manager {
         if !matches!(mode, Mode::BuiltinPolicy | Mode::Plugin | Mode::External) {
             return Err("controller required only for active modes".into());
         }
-        let measured = Command::measured(state).ok_or("invalid measured pose or gains")?;
         self.stop_active();
+        let Some(measured) = Command::measured(state) else {
+            self.mode = Mode::Limp;
+            self.output = None;
+            return Err("invalid measured pose or gains".into());
+        };
         self.mode = Mode::Hold;
         self.output = Some(measured);
         if let Err(e) = controller.init(state) {
@@ -135,8 +139,12 @@ impl Manager {
     }
 
     pub fn hold(&mut self, state: &State) -> Result<(), &'static str> {
-        let measured = Command::measured(state).ok_or("invalid measured pose or gains")?;
         self.stop_active();
+        let Some(measured) = Command::measured(state) else {
+            self.mode = Mode::Limp;
+            self.output = None;
+            return Err("invalid measured pose or gains");
+        };
         self.mode = Mode::Hold;
         self.output = Some(measured);
         Ok(())
@@ -252,6 +260,17 @@ mod tests {
         );
         m.limp();
         assert!(m.step(&state(0.1)).unwrap().is_none());
+    }
+    #[test]
+    fn failed_hold_preempts_controller_and_enters_limp() {
+        let mut m = Manager::new(0.1).unwrap();
+        m.select(Mode::Plugin, Box::new(Fixed(1.0)), &state(0.2))
+            .unwrap();
+        let mut bad = state(0.2);
+        bad.sensors.positions[0] = f64::NAN;
+        assert!(m.hold(&bad).is_err());
+        assert_eq!(m.mode(), Mode::Limp);
+        assert!(m.step(&state(0.2)).unwrap().is_none());
     }
     #[test]
     fn rejects_unknown_gains_and_invalid_limit() {
