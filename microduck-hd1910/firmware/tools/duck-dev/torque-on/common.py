@@ -17,7 +17,7 @@ import sys
 import time
 from datetime import datetime, timezone
 
-from duckctrl import Client, JOINT_NAMES, SHM_ABI_VERSION, STATE_REGION_SIZE, CMD_REGION_SIZE
+from duckctrl import Client, JOINT_NAMES, SHM_ABI_VERSION, STATE_REGION_SIZE, CMD_REGION_SIZE, ShmBusy
 from duckctrl.recorder import read_records
 from duckctrl.shm import COMMAND_TRANSMITTED
 
@@ -230,7 +230,7 @@ class Run:
         while time.monotonic() < end:
             try:
                 s = self.client.read_state()
-            except TimeoutError:  # seqlock contention is not a new observation
+            except ShmBusy:  # seqlock contention is not a new observation
                 s = None
             if s and s.tick > self.last_tick:
                 self.last_tick = s.tick

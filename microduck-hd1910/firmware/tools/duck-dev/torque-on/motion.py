@@ -8,7 +8,7 @@ from common import AMP, HEAD, HEAD_MASK, accepted, gains, mixed, require, transm
 class Publisher:
     def __init__(self, r, mask):
         self.r, self.mask = r, mask
-        self.lease = r.client.claim(mask, ttl_ticks=60, sync_mode='latest')
+        self.lease = r.client.claim(mask, ttl_ms=1200, sync_mode='latest')
         require(self.lease.mask == mask, f'wrong lease mask: {self.lease.mask:#x}')
         reply = accepted(r.client.set_mode('external', sync_mode='latest', max_rate_rad_s=.5))
         require(reply['mode'] == 'external', f'wrong mode: {reply}')
@@ -19,7 +19,7 @@ class Publisher:
                 and s.owned_mask == self.mask, f'not owned/ready/upright at tick {s.tick}, mask={s.owned_mask:#x}')
         self.lease.write(pose, kp=p, kd=0, torque_limit=1000, mask=self.mask)
         if time.monotonic() >= self.renew_at:
-            accepted(self.lease.renew(60))
+            accepted(self.lease.renew(1200))
             self.renew_at = time.monotonic() + .25
 
 

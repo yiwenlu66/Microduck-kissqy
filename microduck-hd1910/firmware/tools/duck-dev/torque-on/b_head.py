@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """External yaw: SIGKILL a child near the peak, then handback and held fall."""
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -146,7 +147,11 @@ def records(r, rows):
             'missing recorder coverage of head handback')
     require(rows[0].confirmed_kp[HEAD] == 6 and transmitted(rows[0]), 'no transmitted P6 anchor in recorder')
     max_rate = 0.
+    max_bounded_rate = 0.
     moves = 0
+    count_rad = math.tau / 4096
+    move_dt = 0.
+    move_travel = 0.
     for a, b in zip(rows, rows[1:]):
         if not transmitted(b):
             continue
@@ -157,10 +162,22 @@ def records(r, rows):
             dt = min(.05, max(.001, (b.t_read_ns-a.t_read_ns)/1e9))
             rate = delta/dt
             max_rate = max(max_rate, rate)
-            require(delta <= .5*dt + .00005, f'handback slew exceeded 0.5 rad/s at tick {b.tick}: {rate:.5f}')
+            # R4 float-accumulated handback: bounded float target obeys 0.5 rad/s directly,
+            # quantized 4096-count wire delta is <= 0.5*dt + 1 count, and window mean <= 0.5 rad/s.
+            bnd_delta = abs(b.bounded_targets_rad[HEAD]-a.bounded_targets_rad[HEAD])
+            max_bounded_rate = max(max_bounded_rate, bnd_delta/dt)
+            require(bnd_delta <= .5*dt + .00005,
+                    f'bounded handback slew exceeded 0.5 rad/s at tick {b.tick}: {bnd_delta/dt:.5f}')
+            require(delta <= .5*dt + count_rad + .00005,
+                    f'wire handback slew exceeded 0.5 rad/s + 1 count at tick {b.tick}: {rate:.5f}')
+            move_dt += dt
+            move_travel += delta
+    mean_rate = move_travel / move_dt if move_dt > 0 else 0.
+    require(mean_rate <= .5 + .01, f'mean handback slew exceeded 0.5 rad/s: {mean_rate:.5f}')
     travel = rows[0].transmitted_targets_rad[HEAD]-rows[-1].transmitted_targets_rad[HEAD]
     r.note('recorder P6→P5 before yaw ramp', rows=len(rows), moving_ticks=moves, max_rad_s=max_rate,
-           limit_rad_s=.5, target_travel_rad=travel, timestamp_allowance_rad=.00005)
+           max_bounded_rad_s=max_bounded_rate, mean_rad_s=mean_rate, limit_rad_s=.5,
+           target_travel_rad=travel, timestamp_allowance_rad=.00005)
     require(moves >= 5 and travel >= .12, f'no meaningful measured handback: moves={moves}, travel={travel}')
 
 
