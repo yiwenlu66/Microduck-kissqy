@@ -444,21 +444,45 @@ impl ControlPlane {
     }
 }
 
+fn client_timestamp_is_fresh(client_ns: u64, now_ns: u64, max_age_ns: u64) -> bool {
+    client_ns > 0
+        && client_ns <= now_ns.saturating_add(1_000_000)
+        && now_ns.saturating_sub(client_ns) <= max_age_ns
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::client_timestamp_is_fresh;
+
+    #[test]
+    fn timestamp_age_and_future_skew_boundaries() {
+        let now = 1_000_000_000;
+        assert!(client_timestamp_is_fresh(now - 40_000_000, now, 40_000_000));
+        assert!(!client_timestamp_is_fresh(now - 40_000_001, now, 40_000_000));
+        assert!(client_timestamp_is_fresh(now + 1_000_000, now, 40_000_000));
+        assert!(!client_timestamp_is_fresh(now + 1_000_001, now, 40_000_000));
+        assert!(!client_timestamp_is_fresh(0, now, 40_000_000));
+    }
+}
+
 struct ActiveLease {
     token: Token,
     mask: u32,
     lease_generation: u64,
     expires_tick: u64,
     max_age_ticks: u64,
+    max_age_ns: Option<u64>,
     sync_mode: SyncMode,
     shm: CmdShm,
     last_command_seq: Option<u64>,
+    last_accepted_seq: Option<u64>,
 }
 
 /// Control-thread-only external lease & command-memfd arbiter.
 /// Shared via `Arc<Mutex<_>>` solely between [`ControllerHost`] and [`ExternalShmController`]
 /// on the same control thread (never contended across threads).
 struct ExternalBus {
+    state_shm: Arc<StateShm>,
     book: LeaseBook,
     leases: Vec<ActiveLease>,
     next_generation: u64,
@@ -472,7 +496,7 @@ struct ExternalBus {
 }
 
 impl ExternalBus {
-    fn new() -> Self {
+    fn new(state_shm: Arc<StateShm>) -> Self {
         let default_joint = JointCommand {
             position_rad: 0.0,
             gains: Gains {
@@ -482,6 +506,7 @@ impl ExternalBus {
             },
         };
         Self {
+            state_shm,
             book: LeaseBook::default(),
             leases: Vec::new(),
             next_generation: 1,
@@ -544,6 +569,13 @@ impl ExternalBus {
         if max_age_ticks == 0 {
             return fail("max_age_ticks must be >= 1".into());
         }
+        let max_age_ns = match params.max_age_ms {
+            Some(ms) => match ms.checked_mul(1_000_000).filter(|ns| *ns > 0) {
+                Some(ns) => Some(ns),
+                None => return fail("max_age_ms must be positive and fit in nanoseconds".into()),
+            },
+            None => None,
+        };
         // Expire any overdue leases first so stale expired leases don't block a fresh claim.
         self.prune_expired(tick);
 
@@ -572,9 +604,11 @@ impl ExternalBus {
             lease_generation,
             expires_tick,
             max_age_ticks,
+            max_age_ns,
             sync_mode,
             shm,
             last_command_seq: None,
+            last_accepted_seq: None,
         });
 
         ClaimOutcome {
@@ -678,16 +712,21 @@ impl ExternalBus {
             let is_lockstep = matches!(lease.sync_mode, SyncMode::Lockstep { .. });
             let mut lockstep_matched = false;
             if let Ok(Some(payload)) = lease.shm.try_read() {
+                let now_ns = proto::clock::monotonic_ns();
+                let max_age_ns = lease.max_age_ns.unwrap_or_else(|| self.state_shm.period_ns().saturating_mul(2));
+                let timestamp_ok = client_timestamp_is_fresh(payload.t_client_ns, now_ns, max_age_ns);
                 let header_ok = payload.token == lease.token
                     && payload.lease_generation == lease.lease_generation
-                    && payload.t_client_ns > 0
                     && payload.mask != 0
                     && (payload.mask & !lease.mask) == 0;
                 let tick_ok = !is_lockstep || payload.target_tick == tick;
                 let fresh_seq = lease
                     .last_command_seq
                     .is_none_or(|prev| payload.command_seq > prev);
-                if header_ok && tick_ok && fresh_seq {
+                if header_ok && fresh_seq && !timestamp_ok {
+                    // Consume rejected frames so a future-dated frame cannot mature later.
+                    lease.last_command_seq = Some(payload.command_seq);
+                } else if header_ok && timestamp_ok && tick_ok && fresh_seq {
                     let cmd = payload.to_command();
                     if self
                         .book
@@ -695,12 +734,16 @@ impl ExternalBus {
                         .is_ok()
                     {
                         lease.last_command_seq = Some(payload.command_seq);
-                        self.last_recv_ns = proto::clock::monotonic_ns();
+                        lease.last_accepted_seq = Some(payload.command_seq);
+                        self.last_recv_ns = now_ns;
                         if is_lockstep {
                             lockstep_matched = true;
                         }
                     }
-                } else if header_ok && is_lockstep && payload.target_tick == tick && !fresh_seq {
+                } else if header_ok && timestamp_ok && is_lockstep && payload.target_tick == tick
+                    && lease.last_accepted_seq == Some(payload.command_seq)
+                    && lease.last_command_seq == Some(payload.command_seq)
+                {
                     lockstep_matched = true;
                 }
             }
@@ -834,7 +877,7 @@ impl ControllerHost {
             rx: plane.take_receiver(),
             manager: Manager::new(DEFAULT_CUSTOM_MAX_STEP_RAD)
                 .expect("default custom slew limit is valid"),
-            external_bus: Arc::new(Mutex::new(ExternalBus::new())),
+            external_bus: Arc::new(Mutex::new(ExternalBus::new(Arc::clone(plane.state_shm())))),
             recorder: None,
             custom_active: false,
             gains_dirty: false,

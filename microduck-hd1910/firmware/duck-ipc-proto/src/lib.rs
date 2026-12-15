@@ -2826,6 +2826,9 @@ pub struct ControllerClaimParams {
     pub ttl_ticks: u64,
     #[serde(default)]
     pub max_age_ticks: Option<u64>,
+    /// Maximum client production age in milliseconds; defaults to two control periods.
+    #[serde(default)]
+    pub max_age_ms: Option<u64>,
     #[serde(default)]
     pub sync_mode: Option<String>,
     #[serde(default)]
@@ -6941,6 +6944,7 @@ mod tests {
             mask: 0x7fff,
             ttl_ticks: 50,
             max_age_ticks: Some(5),
+            max_age_ms: Some(40),
             sync_mode: Some("latest".into()),
             lockstep_deadline_us: Some(4000),
         };

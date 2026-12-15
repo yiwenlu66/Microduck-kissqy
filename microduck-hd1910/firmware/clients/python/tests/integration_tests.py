@@ -35,6 +35,17 @@ sys.path.insert(0, str(FW_DIR / "tools" / "feetech-emu"))
 
 from duckctrl import ALL_JOINTS_MASK, Client, NUM_JOINTS
 from duckctrl.client import RpcError
+import duckctrl.shm as shm_module
+
+
+def write_with_timestamp(lease, target, timestamp_ns, **kwargs):
+    """Publish a frame with a controlled production time for freshness tests."""
+    original = shm_module.monotonic_ns
+    try:
+        shm_module.monotonic_ns = lambda: timestamp_ns
+        lease.write(target, **kwargs)
+    finally:
+        shm_module.monotonic_ns = original
 
 
 def stop_proc(proc: subprocess.Popen[object] | None) -> None:
@@ -173,6 +184,43 @@ def run_fake_suite(robotd_bin: Path) -> None:
                 time.sleep(0.22)
                 snap = c1.read_state()
                 assert abs(snap.last_targets_rad[0] - goal[0]) < 0.01, snap.last_targets_rad[0]
+                assert c1.set_mode("builtin-policy")["accepted"]
+
+            # A newly sequenced frame must still be fresh at publication.
+            with c1.claim(mask=1, ttl_ticks=100, max_age_ticks=30) as a:
+                assert c1.set_mode("external", max_step_rad=0.2)["accepted"]
+                time.sleep(0.08)
+                snap = c1.read_state()
+                before = snap.last_targets_rad[0]
+                goal = list(snap.positions_rad)
+                goal[0] = before - 0.2
+                write_with_timestamp(a, goal, 1)
+                time.sleep(0.10)
+                assert abs(c1.read_state().last_targets_rad[0] - before) < 0.01
+                write_with_timestamp(a, goal, time.monotonic_ns() + 200_000_000)
+                # An initially future-dated frame must not become valid just by waiting.
+                time.sleep(0.30)
+                assert abs(c1.read_state().last_targets_rad[0] - before) < 0.01
+                a.write(goal)
+                time.sleep(0.08)
+                assert abs(c1.read_state().last_targets_rad[0] - goal[0]) < 0.01
+                assert c1.set_mode("builtin-policy")["accepted"]
+
+            # An explicit production-age limit overrides the two-period default.
+            with c1.claim(mask=1, ttl_ticks=100, max_age_ms=500) as a:
+                assert c1.set_mode("external", max_step_rad=0.2)["accepted"]
+                time.sleep(0.08)
+                snap = c1.read_state()
+                goal = list(snap.positions_rad)
+                goal[0] += 0.15
+                write_with_timestamp(a, goal, time.monotonic_ns() - 200_000_000)
+                time.sleep(0.08)
+                assert abs(c1.read_state().last_targets_rad[0] - goal[0]) < 0.01
+                old_goal = list(goal)
+                old_goal[0] -= 0.3
+                write_with_timestamp(a, old_goal, time.monotonic_ns() - 600_000_000)
+                time.sleep(0.08)
+                assert abs(c1.read_state().last_targets_rad[0] - goal[0]) < 0.01
                 assert c1.set_mode("builtin-policy")["accepted"]
 
             # Claim joints 0 and 5 (mask = 0b100001) on c1.
@@ -626,6 +674,28 @@ device = "default"
                              for row in event["writes"] if row["id"] == 32]
                 # ID 32 calibration: direction -1, zero 2019; 0.3 rad is raw 1823.
                 assert len(age_goals) >= 2 and all(abs(raw - 1823) <= 2 for raw in age_goals), age_goals
+                assert client.set_mode("builtin-policy")["accepted"]
+
+            # An old client timestamp cannot produce either position or gain writes.
+            with client.claim(1 << 7, ttl_ticks=100, max_age_ticks=20) as a:
+                assert client.set_mode("external", max_step_rad=0.25)["accepted"]
+                time.sleep(0.08)
+                snap = client.read_state()
+                target = list(snap.positions_rad)
+                target[7] = 0.6
+                old_window_start = time.monotonic_ns()
+                write_with_timestamp(a, target, 1, kp=12)
+                time.sleep(0.12)
+                old_window_end = time.monotonic_ns()
+                events = [json.loads(line) for line in wire_log.read_text().splitlines()]
+                writes = [event for event in events
+                          if old_window_start <= event.get("monotonic_ns", 0) <= old_window_end
+                          and event.get("instruction") == "SYNC_WRITE"]
+                assert not any(event.get("address") == 48 and any(row["id"] == 32
+                               for row in event["writes"]) for event in writes), writes
+                assert not any(abs(row["goal_raw"] - 1628) <= 2 for event in writes
+                               if event.get("address") == 42 for row in event["writes"]
+                               if row["id"] == 32), writes
                 assert client.set_mode("builtin-policy")["accepted"]
 
             # Claim all joints, enter external mode, and write custom gains on ONLY

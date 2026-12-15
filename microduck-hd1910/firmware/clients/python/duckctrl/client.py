@@ -220,6 +220,7 @@ class Client:
         ttl_ticks: int = 50,
         *,
         max_age_ticks: int | None = None,
+        max_age_ms: int | None = None,
         sync_mode: str | None = None,
         lockstep_deadline_us: int | None = None,
     ) -> Lease:
@@ -229,6 +230,8 @@ class Client:
         params: dict[str, Any] = {"mask": int(mask), "ttl_ticks": int(ttl_ticks)}
         if max_age_ticks is not None:
             params["max_age_ticks"] = int(max_age_ticks)
+        if max_age_ms is not None:
+            params["max_age_ms"] = int(max_age_ms)
         if sync_mode is not None:
             params["sync_mode"] = sync_mode
         if lockstep_deadline_us is not None:

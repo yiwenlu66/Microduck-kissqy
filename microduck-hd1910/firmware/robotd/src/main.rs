@@ -12015,6 +12015,7 @@ mod controller_wiring_tests {
                 mask: 0b1,
                 ttl_ticks: 40,
                 max_age_ticks: Some(3),
+                max_age_ms: None,
                 sync_mode: Some("latest".into()),
                 lockstep_deadline_us: None,
             })
@@ -12032,6 +12033,7 @@ mod controller_wiring_tests {
                 mask: 0b11,
                 ttl_ticks: 40,
                 max_age_ticks: Some(3),
+                max_age_ms: None,
                 sync_mode: None,
                 lockstep_deadline_us: None,
             })
@@ -12127,6 +12129,7 @@ mod controller_wiring_tests {
                 mask: 0b10,
                 ttl_ticks: 40,
                 max_age_ticks: Some(2),
+                max_age_ms: None,
                 sync_mode: Some("lockstep".into()),
                 lockstep_deadline_us: Some(2000),
             })
