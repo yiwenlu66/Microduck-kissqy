@@ -1,4 +1,4 @@
-"""Pure-Python shared-memory + Unix-socket client for the robotd controller API."""
+"""Python shared-memory + Unix-socket client for the robotd controller API."""
 
 from .client import Client, Lease
 from .shm import (

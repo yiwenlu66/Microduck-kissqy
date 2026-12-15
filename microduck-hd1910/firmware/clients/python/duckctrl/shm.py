@@ -1,14 +1,13 @@
-"""Fixed-layout little-endian shared-memory ABI and libatomic seqlock helpers.
+"""Fixed-layout little-endian shared-memory ABI and native seqlock helper.
 
-Matches `robotd/src/shm.rs` byte-for-byte. Uses GCC `libatomic.so.1`
-(`__atomic_load_8` / `__atomic_store_8`) for real cross-process acquire/release/seq_cst
-atomic operations on the seqlock sequence counters.
+The helper keeps payload copies and ordering fences together, matching robotd.
 """
 
 from __future__ import annotations
 
 import ctypes
-import ctypes.util
+import platform
+from pathlib import Path
 import mmap
 import os
 import time
@@ -60,46 +59,35 @@ JOINT_NAMES = (
     "right_ankle",
 )
 
-# C11 / GCC memory order constants for libatomic.
-_ATOMIC_RELAXED = 0
-_ATOMIC_ACQUIRE = 2
-_ATOMIC_RELEASE = 3
-_ATOMIC_SEQ_CST = 5
-
 MAX_SEQLOCK_RETRIES = 16
 
 
-def _load_libatomic() -> ctypes.CDLL:
-    candidates = [
-        ctypes.util.find_library("atomic"),
-        "libatomic.so.1",
-        "/usr/lib/libatomic.so.1",
-        "/usr/lib/x86_64-linux-gnu/libatomic.so.1",
-        "/usr/lib/aarch64-linux-gnu/libatomic.so.1",
-    ]
-    for path in candidates:
-        if not path:
-            continue
-        try:
-            lib = ctypes.CDLL(path)
-            if hasattr(lib, "__atomic_load_8") and hasattr(lib, "__atomic_store_8"):
-                lib.__atomic_load_8.argtypes = [ctypes.c_void_p, ctypes.c_int]
-                lib.__atomic_load_8.restype = ctypes.c_uint64
-                lib.__atomic_store_8.argtypes = [
-                    ctypes.c_void_p,
-                    ctypes.c_uint64,
-                    ctypes.c_int,
-                ]
-                lib.__atomic_store_8.restype = None
-                return lib
-        except OSError:
-            continue
-    raise RuntimeError(
-        "libatomic.so.1 is required for cross-process atomic seqlock operations"
-    )
+def _load_seqlock() -> ctypes.CDLL:
+    arch = platform.machine().lower()
+    path = Path(__file__).resolve().parent / "native" / f"libduck_seqlock_{arch}.so"
+    try:
+        lib = ctypes.CDLL(str(path))
+        lib.duck_seq_load.argtypes = [ctypes.c_void_p]
+        lib.duck_seq_load.restype = ctypes.c_uint64
+        lib.duck_seq_read.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+                                     ctypes.c_uint, ctypes.POINTER(ctypes.c_uint64)]
+        lib.duck_seq_read.restype = ctypes.c_int
+        lib.duck_seq_write.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+                                      ctypes.c_uint64]
+        lib.duck_seq_write.restype = None
+        for name in ("duck_shm_abi_version", "duck_state_payload_size", "duck_cmd_payload_size"):
+            fn = getattr(lib, name)
+            fn.argtypes = []
+            fn.restype = ctypes.c_size_t
+        return lib
+    except (OSError, AttributeError) as exc:
+        raise RuntimeError(
+            f"duckctrl native seqlock helper unavailable at {path}; "
+            "run duckctrl/native/build.sh before using this client"
+        ) from exc
 
 
-_LIBATOMIC = _load_libatomic()
+_SEQLOCK = _load_seqlock()
 _LIBC = ctypes.CDLL(None, use_errno=True)
 _LIBC.mmap.argtypes = [
     ctypes.c_void_p,
@@ -113,14 +101,6 @@ _LIBC.mmap.restype = ctypes.c_void_p
 _LIBC.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
 _LIBC.munmap.restype = ctypes.c_int
 _MAP_FAILED = ctypes.c_void_p(-1).value
-
-
-def atomic_load_u64(addr: int, order: int = _ATOMIC_SEQ_CST) -> int:
-    return int(_LIBATOMIC.__atomic_load_8(ctypes.c_void_p(addr), order))
-
-
-def atomic_store_u64(addr: int, value: int, order: int = _ATOMIC_SEQ_CST) -> None:
-    _LIBATOMIC.__atomic_store_8(ctypes.c_void_p(addr), value & 0xFFFFFFFFFFFFFFFF, order)
 
 
 def monotonic_ns() -> int:
@@ -259,6 +239,11 @@ assert CmdSlot.seq.offset == 0
 assert CmdSlot.payload.offset == 8
 assert CMD_REGION_SIZE == 320
 
+if (_SEQLOCK.duck_shm_abi_version(), _SEQLOCK.duck_state_payload_size(), _SEQLOCK.duck_cmd_payload_size()) != (
+        SHM_ABI_VERSION, ctypes.sizeof(StatePayload), ctypes.sizeof(CmdPayload)):
+    raise RuntimeError("native seqlock helper ABI/layout mismatch; rebuild duckctrl/native/build.sh")
+
+
 
 @dataclass(frozen=True)
 class Gains:
@@ -349,7 +334,6 @@ class StateReader:
             raise OSError(err, os.strerror(err), path)
         self._base_addr = int(addr)
         self._seq_addr = self._base_addr + StateRegion.slot.offset + StateSlot.seq.offset
-        self._payload_addr = self._base_addr + StateRegion.slot.offset + StateSlot.payload.offset
         self._payload_size = ctypes.sizeof(StatePayload)
 
         header = StateHeader.from_buffer_copy(
@@ -379,51 +363,49 @@ class StateReader:
         """Bounded-retry atomic seqlock read. Returns None if no frame published yet."""
         if self._base_addr is None:
             raise RuntimeError("StateReader is closed")
-        for _ in range(MAX_SEQLOCK_RETRIES):
-            s1 = atomic_load_u64(self._seq_addr, _ATOMIC_SEQ_CST)
-            if s1 == 0:
-                return None
-            if s1 & 1:
-                continue
-            raw = ctypes.string_at(self._payload_addr, self._payload_size)
-            s2 = atomic_load_u64(self._seq_addr, _ATOMIC_SEQ_CST)
-            if s1 == s2:
-                p = StatePayload.from_buffer_copy(raw)
-                return StateSnapshot(
-                    seq=s1,
-                    instance_id=self.instance_id,
-                    generation=int(p.generation),
-                    tick=int(p.tick),
-                    t_read_ns=int(p.t_read_ns),
-                    t_publish_ns=int(p.t_publish_ns),
-                    owned_mask=int(p.owned_mask),
-                    active_mode=int(p.active_mode),
-                    mode_name=MODE_NAMES.get(int(p.active_mode), "unknown"),
-                    flags=int(p.flags),
-                    positions_rad=tuple(float(p.positions_rad[i]) for i in range(NUM_JOINTS)),
-                    velocities_rad_s=tuple(float(p.velocities_rad_s[i]) for i in range(NUM_JOINTS)),
-                    currents_ma=tuple(float(p.currents_ma[i]) for i in range(NUM_JOINTS)),
-                    requested_targets_rad=tuple(p.command.requested_targets_rad),
-                    bounded_targets_rad=tuple(p.command.bounded_targets_rad),
-                    transmitted_targets_rad=tuple(p.command.transmitted_targets_rad),
-                    t_apply_ns=int(p.command.t_apply_ns),
-                    applied_tick=int(p.command.applied_tick),
-                    command_flags=int(p.command.flags),
-                    gyro_rad_s=(float(p.gyro_rad_s[0]), float(p.gyro_rad_s[1]), float(p.gyro_rad_s[2])),
-                    gravity=(float(p.gravity[0]), float(p.gravity[1]), float(p.gravity[2])),
-                    quat_wxyz=(
-                        float(p.quat_wxyz[0]),
-                        float(p.quat_wxyz[1]),
-                        float(p.quat_wxyz[2]),
-                        float(p.quat_wxyz[3]),
-                    ),
-                    confirmed_kp=tuple(int(p.confirmed_kp[i]) for i in range(NUM_JOINTS)),
-                    confirmed_kd=tuple(int(p.confirmed_kd[i]) for i in range(NUM_JOINTS)),
-                    confirmed_torque_limit=tuple(
-                        int(p.confirmed_torque_limit[i]) for i in range(NUM_JOINTS)
-                    ),
-                )
-        raise TimeoutError("state SHM seqlock retry budget exhausted")
+        p = StatePayload()
+        accepted_seq = ctypes.c_uint64()
+        result = _SEQLOCK.duck_seq_read(self._seq_addr, ctypes.byref(p), self._payload_size,
+                                       MAX_SEQLOCK_RETRIES, ctypes.byref(accepted_seq))
+        if result == 0:
+            return None
+        if result < 0:
+            raise TimeoutError("state SHM seqlock retry budget exhausted")
+        s1 = accepted_seq.value
+        return StateSnapshot(
+            seq=s1,
+            instance_id=self.instance_id,
+            generation=int(p.generation),
+            tick=int(p.tick),
+            t_read_ns=int(p.t_read_ns),
+            t_publish_ns=int(p.t_publish_ns),
+            owned_mask=int(p.owned_mask),
+            active_mode=int(p.active_mode),
+            mode_name=MODE_NAMES.get(int(p.active_mode), "unknown"),
+            flags=int(p.flags),
+            positions_rad=tuple(float(p.positions_rad[i]) for i in range(NUM_JOINTS)),
+            velocities_rad_s=tuple(float(p.velocities_rad_s[i]) for i in range(NUM_JOINTS)),
+            currents_ma=tuple(float(p.currents_ma[i]) for i in range(NUM_JOINTS)),
+            requested_targets_rad=tuple(p.command.requested_targets_rad),
+            bounded_targets_rad=tuple(p.command.bounded_targets_rad),
+            transmitted_targets_rad=tuple(p.command.transmitted_targets_rad),
+            t_apply_ns=int(p.command.t_apply_ns),
+            applied_tick=int(p.command.applied_tick),
+            command_flags=int(p.command.flags),
+            gyro_rad_s=(float(p.gyro_rad_s[0]), float(p.gyro_rad_s[1]), float(p.gyro_rad_s[2])),
+            gravity=(float(p.gravity[0]), float(p.gravity[1]), float(p.gravity[2])),
+            quat_wxyz=(
+                float(p.quat_wxyz[0]),
+                float(p.quat_wxyz[1]),
+                float(p.quat_wxyz[2]),
+                float(p.quat_wxyz[3]),
+            ),
+            confirmed_kp=tuple(int(p.confirmed_kp[i]) for i in range(NUM_JOINTS)),
+            confirmed_kd=tuple(int(p.confirmed_kd[i]) for i in range(NUM_JOINTS)),
+            confirmed_torque_limit=tuple(
+                int(p.confirmed_torque_limit[i]) for i in range(NUM_JOINTS)
+            ),
+        )
 
     def close(self) -> None:
         addr = getattr(self, "_base_addr", None)
@@ -456,7 +438,6 @@ class CmdWriter:
         )
         self._base_addr = ctypes.addressof(ctypes.c_char.from_buffer(self._mm))
         self._seq_addr = self._base_addr + CmdRegion.slot.offset + CmdSlot.seq.offset
-        self._payload_offset = CmdRegion.slot.offset + CmdSlot.payload.offset
         self._payload_size = ctypes.sizeof(CmdPayload)
 
         header = CmdHeader.from_buffer_copy(self._mm, 0)
@@ -484,7 +465,7 @@ class CmdWriter:
         self.lease_generation = expected_lease_generation
         self.leased_mask = expected_mask
         self._command_seq = 0
-        self._seqlock = atomic_load_u64(self._seq_addr, _ATOMIC_SEQ_CST)
+        self._seqlock = _SEQLOCK.duck_seq_load(self._seq_addr)
         if self._seqlock & 1:
             self._seqlock += 1
 
@@ -530,12 +511,9 @@ class CmdWriter:
             payload.kd[i] = kd_arr[i]
             payload.torque_limit[i] = tl_arr[i]
 
-        odd = self._seqlock + 1
-        even = self._seqlock + 2
-        atomic_store_u64(self._seq_addr, odd, _ATOMIC_SEQ_CST)
-        self._mm[self._payload_offset : self._payload_offset + self._payload_size] = bytes(payload)
-        atomic_store_u64(self._seq_addr, even, _ATOMIC_SEQ_CST)
-        self._seqlock = even
+        _SEQLOCK.duck_seq_write(self._seq_addr, ctypes.byref(payload), self._payload_size,
+                                 self._seqlock)
+        self._seqlock = (self._seqlock + 2) & 0xFFFFFFFFFFFFFFFF
         return self._command_seq
 
     def close(self) -> None:
