@@ -467,6 +467,98 @@ fn client_timestamp_is_fresh(client_ns: u64, now_ns: u64, max_age_ns: u64) -> bo
 }
 
 #[cfg(test)]
+mod fall_supersede_tests {
+    use super::*;
+    use crate::intents::Intents;
+    use duck_control::controller::Gains;
+    use duck_control::io::FakeIo;
+    use duck_control::safety::{Safety, SafetyConfig};
+    use duck_control::Sensors;
+
+    fn addressed_state() -> State {
+        State {
+            sensors: Sensors {
+                positions: [0.0; NUM_JOINTS],
+                ..Sensors::default()
+            },
+            confirmed_gains: [Gains {
+                kp: 8,
+                kd: 3,
+                torque_limit: 800,
+            }; NUM_JOINTS],
+            tick: 1,
+            dt: Duration::from_millis(20),
+        }
+    }
+
+    fn gates(tick: u64) -> LoopGates {
+        LoopGates {
+            ready: true,
+            torque_on: true,
+            torque_unknown: false,
+            powered_off: false,
+            in_limp_fall: false,
+            imu_warm: true,
+            fallen: false,
+            tick,
+            dt: Duration::from_millis(20),
+        }
+    }
+
+    /// A fall whose gain restoration never confirmed must not swallow the controller a client
+    /// enters right after: `handle_set_mode` may not leave `fall_hold` where the next
+    /// `step_custom` will command it and `restore_after_fall` will replace the new controller.
+    #[tokio::test]
+    async fn entering_a_custom_mode_supersedes_a_pending_fall_restoration() {
+        let plane = ControlPlane::new(20_000_000, None);
+        let mut host = ControllerHost::new(&plane, 0, false);
+        let mut safety = Safety::new(FakeIo::at([0.0; NUM_JOINTS]), SafetyConfig::default());
+        safety.set_torque(true).expect("fake torque on");
+        let state = addressed_state();
+        host.manager.hold(&state).expect("measured hold");
+        host.static_owned_mask = ALL_JOINTS_MASK;
+        host.custom_active = true;
+        host.gains_dirty = true;
+        host.confirmed_gains = Some(state.confirmed_gains);
+        // The fall captured this pose and its restoration is still unconfirmed.
+        host.fall_hold = Command::measured(&state);
+        host.fall_restore_pending = true;
+
+        let mut torque_cut = false;
+        let status = host
+            .handle_set_mode(
+                ModeRequest::External {
+                    max_rate_rad_s: Some(1.0),
+                    sync_mode: None,
+                },
+                &mut safety,
+                Some(&state.sensors),
+                gates(2),
+                &plane,
+                &Intents::new(),
+                &mut torque_cut,
+            )
+            .expect("external entry");
+        assert_eq!(status.mode, Mode::External);
+
+        let step = host.step_custom(
+            Some(&state.sensors),
+            [0.0; NUM_JOINTS],
+            gates(2),
+            &plane,
+        );
+        assert_eq!(
+            step.label, "external",
+            "the freshly accepted controller must step, not the captured fall hold"
+        );
+        assert!(
+            !host.fall_restore_pending(),
+            "the new controller supersedes the fall's captured hold"
+        );
+    }
+}
+
+#[cfg(test)]
 mod timestamp_tests {
     use super::client_timestamp_is_fresh;
 
@@ -1602,7 +1694,7 @@ impl ControllerHost {
                 })
             }
             ModeRequest::Hold => {
-                let state = self.prepare_custom_handoff(safety, sensors, gates)?;
+                let (state, restore_owed) = self.prepare_custom_handoff(safety, sensors, gates)?;
                 let mut replacement = Manager::new(safety.custom_max_rate_rad_s()).map_err(|e| e.to_owned())?;
                 replacement.hold(&state).map_err(|e| e.to_owned())?;
                 self.manager.limp();
@@ -1612,7 +1704,7 @@ impl ControllerHost {
                 self.custom_active = true;
                 self.handback_anchor = None;
                 self.gains_dirty = true;
-                self.needs_gain_restore = false;
+                self.needs_gain_restore = restore_owed;
                 self.static_owned_mask = ALL_JOINTS_MASK;
                 self.confirmed_gains = Some(state.confirmed_gains);
                 self.last_command = Command::measured(&state);
@@ -1633,7 +1725,7 @@ impl ControllerHost {
                 if !limit.is_finite() || limit <= 0.0 {
                     return Err("max_rate_rad_s must be positive and finite".into());
                 }
-                let state = self.prepare_custom_handoff(safety, sensors, gates)?;
+                let (state, restore_owed) = self.prepare_custom_handoff(safety, sensors, gates)?;
                 let mut replacement = Manager::new(limit.min(safety.custom_max_rate_rad_s())).map_err(|e| e.to_owned())?;
                 let ctrl = Box::new(ExternalShmController { bus: Arc::clone(&self.external_bus) });
                 replacement.select(Mode::External, ctrl, &state)?;
@@ -1648,7 +1740,7 @@ impl ControllerHost {
                 self.custom_active = true;
                 self.handback_anchor = None;
                 self.gains_dirty = true;
-                self.needs_gain_restore = false;
+                self.needs_gain_restore = restore_owed;
                 self.static_owned_mask = 0;
                 self.confirmed_gains = Some(state.confirmed_gains);
                 self.last_command = Command::measured(&state);
@@ -1674,7 +1766,7 @@ impl ControllerHost {
                 if !limit.is_finite() || limit <= 0.0 {
                     return Err("max_rate_rad_s must be positive and finite".into());
                 }
-                let state = self.prepare_custom_handoff(safety, sensors, gates)?;
+                let (state, restore_owed) = self.prepare_custom_handoff(safety, sensors, gates)?;
                 let mut replacement = Manager::new(limit.min(safety.custom_max_rate_rad_s())).map_err(|e| e.to_owned())?;
                 replacement.select(mode, controller, &state)?;
                 self.manager.limp();
@@ -1686,7 +1778,7 @@ impl ControllerHost {
                 self.custom_active = true;
                 self.handback_anchor = None;
                 self.gains_dirty = true;
-                self.needs_gain_restore = false;
+                self.needs_gain_restore = restore_owed;
                 self.static_owned_mask = owned_mask & ALL_JOINTS_MASK;
                 self.confirmed_gains = Some(state.confirmed_gains);
                 self.last_command = Command::measured(&state);
@@ -1702,12 +1794,17 @@ impl ControllerHost {
         }
     }
 
+    /// Prepare the measured pose and confirmed gains a new custom controller starts from.
+    ///
+    /// The returned flag reports whether the native gain profile is still unconfirmed after
+    /// a fall interrupted its restoration; the caller must keep normal/custom goals blocked
+    /// until it is, instead of driving at gains nobody has read back.
     fn prepare_custom_handoff<T: RobotIo>(
         &mut self,
         safety: &mut Safety<T>,
         sensors: Option<&Sensors>,
         gates: LoopGates,
-    ) -> Result<State, String> {
+    ) -> Result<(State, bool), String> {
         if gates.powered_off {
             return Err("cannot enter custom mode: robot is powering off".into());
         }
@@ -1729,15 +1826,30 @@ impl ControllerHost {
         if sensors.positions.iter().any(|p| !p.is_finite()) {
             return Err("cannot enter custom mode: non-finite joint positions".into());
         }
+        // A fall can leave an unconfirmed gain restoration plus the pose it captured. The
+        // controller just accepted supersedes that hold: clear it, or this tick's
+        // `step_custom` commands the old fall pose and `restore_after_fall`'s
+        // `manager.hold()` replaces the controller the client was just told about.
+        // Discharge the restoration here (best effort) and, when the backend cannot
+        // confirm it, keep every goal blocked through `needs_gain_restore` until it does.
+        let mut restore_owed = false;
+        if self.fall_restore_pending {
+            restore_owed = safety.restore_joint_gains().is_err();
+            self.fall_hold = None;
+            self.fall_restore_pending = false;
+        }
         let confirmed_gains = safety
             .read_joint_gains()
             .map_err(|e| format!("cannot confirm native joint gains for handoff: {e}"))?;
-        Ok(State {
-            sensors,
-            confirmed_gains,
-            tick: gates.tick,
-            dt: gates.dt,
-        })
+        Ok((
+            State {
+                sensors,
+                confirmed_gains,
+                tick: gates.tick,
+                dt: gates.dt,
+            },
+            restore_owed,
+        ))
     }
 
     /// Step the active custom controller for this tick.

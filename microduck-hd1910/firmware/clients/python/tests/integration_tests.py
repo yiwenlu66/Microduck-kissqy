@@ -1286,6 +1286,67 @@ device = "default"
                 handback = client.set_mode("builtin-policy")
                 assert handback["accepted"], handback
 
+            # A newly accepted custom controller must not be destroyed by a fall whose gain
+            # restoration has not been confirmed yet: entering custom mode discharges or
+            # carries that obligation instead of letting restore_after_fall replace the
+            # controller the client was just told about (REVIEW2 R5).
+            with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as lease:
+                assert client.set_mode("external", max_rate_rad_s=0.5)["accepted"]
+                target = list(client.read_state().positions_rad)
+                target[7] = 0.2
+                for _ in range(25):
+                    lease.write(target, kp=8, kd=3, torque_limit=800)
+                    time.sleep(0.02)
+                assert client.read_state().confirmed_kp[7] == 8
+                # The fall's restoration loses its register-48 readback several times, so the
+                # obligation is still outstanding when the robot is upright again.
+                ctl({"op": "fault", "kind": "missing", "id": 32, "opcode": 130, "address": 48, "count": 12})
+                ctl({"op": "tilt", "pitch": 90})
+                deadline = time.monotonic() + 4
+                while time.monotonic() < deadline and not client.read_state().fallen:
+                    time.sleep(0.02)
+                assert client.read_state().fallen
+                time.sleep(0.08)
+                ctl({"op": "tilt", "pitch": 0})
+                deadline = time.monotonic() + 4
+                while time.monotonic() < deadline and client.read_state().fallen:
+                    time.sleep(0.01)
+                assert not client.read_state().fallen
+                # Either the entry is refused while the bus cannot confirm the restoration
+                # (fail-safe), or it is accepted and stays the accepted mode. What must not
+                # happen is `accepted: true` followed by restore_after_fall replacing the new
+                # controller with the fall hold.
+                again = client.set_mode("external", max_rate_rad_s=0.5)
+                if again["accepted"]:
+                    modes = set()
+                    deadline = time.monotonic() + 0.6
+                    while time.monotonic() < deadline:
+                        modes.add(client.layout()["mode"])
+                        time.sleep(0.02)
+                    assert modes == {"external"}, (
+                        f"restore_after_fall replaced the newly accepted controller: {sorted(modes)}"
+                    )
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline:
+                        lease.write(target, kp=9, kd=2, torque_limit=900)
+                        time.sleep(0.02)
+                        if client.read_state().confirmed_kp[7] == 9:
+                            break
+                    assert client.read_state().confirmed_kp[7] == 9, client.read_state()
+                else:
+                    assert again["mode"] != "external", again
+                    assert "gain" in (again.get("reason") or "") or "fall" in (again.get("reason") or ""), again
+                # The refusal path leaves normal goals blocked until the native profile is
+                # restored and confirmed; recovery is the documented retry.
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    left = client.set_mode("builtin-policy")
+                    if left["accepted"]:
+                        break
+                    time.sleep(0.05)
+                assert left["accepted"], left
+                time.sleep(0.3)
+
             # Relax retry must never reintroduce model P after restoring pre-arm P32.
             with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as lease:
                 assert client.set_mode("external")["accepted"]
