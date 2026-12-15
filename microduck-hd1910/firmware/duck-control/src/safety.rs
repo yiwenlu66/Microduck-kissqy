@@ -439,6 +439,34 @@ impl<T: RobotIo> Safety<T> {
         Ok(applied)
     }
 
+    /// Apply a custom native gain vector before the position write. An invalid
+    /// frame is refused before any gains are changed. The ordinary finite/range
+    /// handling and backend per-joint calibration remain authoritative.
+    pub fn apply_custom(
+        &mut self,
+        command: crate::controller::Command,
+        hold: [f64; NUM_JOINTS],
+        running_gain: u16,
+    ) -> Result<Applied, IoError> {
+        if command
+            .joints
+            .iter()
+            .any(|j| !j.position_rad.is_finite() || !j.gains.valid())
+        {
+            return Err(IoError::Bus("invalid custom controller command".into()));
+        }
+        let gains = std::array::from_fn(|i| command.joints[i].gains);
+        self.io.set_joint_gains(&gains)?;
+        let targets = std::array::from_fn(|i| command.joints[i].position_rad);
+        self.apply(targets, hold, running_gain)
+    }
+
+    /// Restore the backend's normal profile before handing control back to the
+    /// built-in controller. Errors must prevent subsequent custom-mode exit goals.
+    pub fn restore_joint_gains(&mut self) -> Result<(), IoError> {
+        self.io.restore_joint_gains()
+    }
+
     fn set_gain(&mut self, kp: u16) -> Result<(), IoError> {
         if self.gain == Some(kp) {
             return Ok(());
@@ -911,6 +939,34 @@ mod tests {
     /// bench robot, and any robot driven through skills or `robotctl` instead of a pad.
     ///
     /// Losing a driver is news. Never having had one is not.
+    #[test]
+    fn custom_gains_change_only_when_needed_and_positions_are_clamped() {
+        use crate::controller::{Command as JointCommand, Gains, JointCommand as Joint};
+        let mut s = safety();
+        let gains = Gains {
+            kp: 5,
+            kd: 0,
+            torque_limit: 1000,
+        };
+        let mut command = JointCommand {
+            joints: [Joint {
+                position_rad: 10.0,
+                gains,
+            }; NUM_JOINTS],
+        };
+        s.apply_custom(command, DEFAULT_POSITION, gain()).unwrap();
+        assert_eq!(s.io().joint_gain_rows_written, NUM_JOINTS);
+        assert_eq!(s.io().last_written.unwrap().positions[0], ACTUATOR_MAX);
+        s.apply_custom(command, DEFAULT_POSITION, gain()).unwrap();
+        assert_eq!(s.io().joint_gain_rows_written, NUM_JOINTS);
+        command.joints[3].gains.kp = 6;
+        s.apply_custom(command, DEFAULT_POSITION, gain()).unwrap();
+        assert_eq!(s.io().joint_gain_rows_written, NUM_JOINTS + 1);
+        command.joints[0].position_rad = f64::NAN;
+        assert!(s.apply_custom(command, DEFAULT_POSITION, gain()).is_err());
+        assert_eq!(s.io().joint_gain_rows_written, NUM_JOINTS + 1);
+    }
+
     #[test]
     fn a_robot_that_has_never_been_driven_reports_no_deadman() {
         let mut s = safety();

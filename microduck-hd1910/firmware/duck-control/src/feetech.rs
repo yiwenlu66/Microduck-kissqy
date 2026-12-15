@@ -2156,6 +2156,8 @@ pub struct FeetechIo {
     torque_state_confirmed: Option<bool>,
     command_clamps_total: u64,
     gain_notice_logged: bool,
+    confirmed_custom_gains: [Option<crate::controller::Gains>; NUM_JOINTS],
+    custom_gains_active: bool,
     telemetry: TelemetryTotals,
     telemetry_sync: SyncTrace,
     hd1910: crate::hd1910::State,
@@ -2271,6 +2273,8 @@ impl FeetechIo {
             torque_state_confirmed: None,
             command_clamps_total: 0,
             gain_notice_logged: false,
+            confirmed_custom_gains: [None; NUM_JOINTS],
+            custom_gains_active: false,
             telemetry: TelemetryTotals::new(),
             telemetry_sync: SyncTrace::default(),
             hd1910: crate::hd1910::State::default(),
@@ -2687,6 +2691,58 @@ impl RobotIo for FeetechIo {
         }
         Ok(())
     }
+    fn set_joint_gains(&mut self, gains: &[crate::controller::Gains; NUM_JOINTS]) -> Result<()> {
+        if !self.command_enabled || self.torque_state_confirmed != Some(true) {
+            return Err(error("custom gains require confirmed enabled torque"));
+        }
+        if gains.iter().any(|g| !g.valid()) {
+            return Err(error("invalid HD1910 custom gain"));
+        }
+        let rows: Vec<_> = self
+            .calibration
+            .joints
+            .iter()
+            .zip(gains.iter())
+            .enumerate()
+            .filter_map(|(i, (joint, gain))| {
+                (self.confirmed_custom_gains[i] != Some(*gain)).then(|| {
+                    let [lo, hi] = gain.torque_limit.to_le_bytes();
+                    (joint.id, vec![lo, hi, gain.kp, gain.kd])
+                })
+            })
+            .collect();
+        if rows.is_empty() {
+            return Ok(());
+        }
+        // A failed broadcast or readback may still have changed arbitrary rows.
+        // Mark all unknown before touching the wire; the next attempt rewrites all.
+        self.confirmed_custom_gains = [None; NUM_JOINTS];
+        self.custom_gains_active = true;
+        self.bus.sync_write(48, &rows)?;
+        crate::hd1910_test::verify(&mut self.bus, &rows)?;
+        self.confirmed_custom_gains = std::array::from_fn(|i| Some(gains[i]));
+        Ok(())
+    }
+    fn restore_joint_gains(&mut self) -> Result<()> {
+        if !self.custom_gains_active {
+            return Ok(());
+        }
+        let normal = match self.hd1910.test_parameters {
+            Some(p) => crate::controller::Gains {
+                kp: p.kp,
+                kd: p.kd,
+                torque_limit: p.torque_limit,
+            },
+            None => crate::controller::Gains {
+                kp: crate::deployment::firmware_p(),
+                kd: 0,
+                torque_limit: 1000,
+            },
+        };
+        self.set_joint_gains(&[normal; NUM_JOINTS])?;
+        self.custom_gains_active = false;
+        Ok(())
+    }
     fn set_torque(&mut self, on: bool) -> Result<()> {
         let ids = self.ids();
         let previously_off = self.torque_state_confirmed == Some(false);
@@ -2759,8 +2815,19 @@ impl RobotIo for FeetechIo {
         self.torque_enabled = on;
         self.command_enabled = on;
         self.torque_state_confirmed = Some(on);
+        self.confirmed_custom_gains = [None; NUM_JOINTS];
         if !on {
-            self.hd1910.disarm(&mut self.bus)?;
+            // Torque is already confirmed off: restore D and limit as well as P,
+            // then let the original disarm restore the pre-arm P. Always attempt
+            // the original rollback even if the custom-profile restore fails.
+            let custom_restore = if self.custom_gains_active {
+                let rows: Vec<_> = ids.iter().map(|id| (*id, vec![0xe8, 0x03, crate::deployment::firmware_p(), 0])).collect();
+                self.bus.sync_write(48, &rows).and_then(|()| crate::hd1910_test::verify(&mut self.bus, &rows))
+            } else { Ok(()) };
+            let disarm = self.hd1910.disarm(&mut self.bus);
+            custom_restore?;
+            disarm?;
+            self.custom_gains_active = false;
         }
         Ok(())
     }
@@ -5329,6 +5396,35 @@ mod hd1910_transport_tests {
                 .iter()
                 .all(|(_, a, p)| [40, 42, 48, 50, 51].contains(a) && (*a != 50 || p.len() == 1))
         );
+    }
+
+    #[test]
+    fn custom_gain_writes_are_confirmed_changed_rows_and_restore_on_relax() {
+        use crate::controller::Gains;
+        let (bus, device) = emulator(false);
+        let mut io = FeetechIo::from_bus(bus, calibration()).unwrap();
+        let mut gains = [Gains { kp: 6, kd: 3, torque_limit: 800 }; NUM_JOINTS];
+        assert!(io.set_joint_gains(&gains).is_err());
+        for _ in 0..30 { io.read().unwrap(); }
+        io.set_torque(true).unwrap();
+        device.writes.lock().unwrap().clear();
+        io.set_joint_gains(&gains).unwrap();
+        assert_eq!(device.writes.lock().unwrap().len(), NUM_JOINTS);
+        io.set_joint_gains(&gains).unwrap();
+        assert_eq!(device.writes.lock().unwrap().len(), NUM_JOINTS);
+        gains[3].kp = 7;
+        io.set_joint_gains(&gains).unwrap();
+        assert_eq!(device.writes.lock().unwrap().len(), NUM_JOINTS + 1);
+        assert_eq!(device.writes.lock().unwrap().last().unwrap().1, 48);
+        io.restore_joint_gains().unwrap();
+        for id in crate::model::JOINT_IDS {
+            assert_eq!(&device.regs.lock().unwrap()[id as usize][48..52], &[0xe8, 0x03, crate::deployment::firmware_p(), 0]);
+        }
+        io.set_joint_gains(&gains).unwrap();
+        io.set_torque(false).unwrap();
+        for id in crate::model::JOINT_IDS {
+            assert_eq!(&device.regs.lock().unwrap()[id as usize][48..52], &[0xe8, 0x03, 32, 0]);
+        }
     }
 
     #[test]

@@ -43,6 +43,15 @@ impl RobotIo for HardwareIo {
     fn set_gain(&mut self, kp: u16) -> Result<()> {
         self.inner_mut().set_gain(kp)
     }
+    fn set_joint_gains(
+        &mut self,
+        gains: &[crate::controller::Gains; crate::model::NUM_JOINTS],
+    ) -> Result<()> {
+        self.inner_mut().set_joint_gains(gains)
+    }
+    fn restore_joint_gains(&mut self) -> Result<()> {
+        self.inner_mut().restore_joint_gains()
+    }
     fn set_torque(&mut self, on: bool) -> Result<()> {
         self.inner_mut().set_torque(on)
     }

@@ -152,6 +152,21 @@ pub trait RobotIo {
     /// a running value of 200.
     fn set_gain(&mut self, kp: u16) -> Result<()>;
 
+    /// Set native per-joint gains. Unsupported backends fail explicitly; this is
+    /// separate from the legacy scalar gain, whose units are backend-specific.
+    fn set_joint_gains(&mut self, _gains: &[crate::controller::Gains; NUM_JOINTS]) -> Result<()> {
+        Err(IoError::Bus(
+            "per-joint gains unsupported by this backend".into(),
+        ))
+    }
+
+    /// Restore the normal gain profile when custom control ends.
+    fn restore_joint_gains(&mut self) -> Result<()> {
+        Err(IoError::Bus(
+            "per-joint gains unsupported by this backend".into(),
+        ))
+    }
+
     /// Torque on or off, every joint.
     ///
     /// On the trait — rather than only on the bus — because bringing the robot up is now something
@@ -234,6 +249,9 @@ pub struct FakeIo {
     pub writes: usize,
     /// Last gain commanded, so a test can tell "went limp" from "stopped commanding".
     pub last_gain: Option<u16>,
+    /// Last complete native gain vector and number of changed rows written.
+    pub last_joint_gains: Option<[crate::controller::Gains; NUM_JOINTS]>,
+    pub joint_gain_rows_written: usize,
     /// Whether the orientation filter reports converged. False models the first seconds after
     /// startup, when projected gravity is not yet a measurement.
     pub imu_ready: bool,
@@ -274,6 +292,8 @@ impl FakeIo {
             reads: 0,
             writes: 0,
             last_gain: None,
+            last_joint_gains: None,
+            joint_gain_rows_written: 0,
             imu_ready: true,
             slow: Some(SlowSensors {
                 volts: 7.4,
@@ -360,6 +380,23 @@ impl RobotIo for FakeIo {
 
     fn set_gain(&mut self, kp: u16) -> Result<()> {
         self.last_gain = Some(kp);
+        Ok(())
+    }
+
+    fn set_joint_gains(&mut self, gains: &[crate::controller::Gains; NUM_JOINTS]) -> Result<()> {
+        if gains.iter().any(|g| !g.valid()) {
+            return Err(IoError::Bus("invalid per-joint gains".into()));
+        }
+        self.joint_gain_rows_written += match self.last_joint_gains {
+            Some(previous) => previous.iter().zip(gains).filter(|(a, b)| a != b).count(),
+            None => NUM_JOINTS,
+        };
+        self.last_joint_gains = Some(*gains);
+        Ok(())
+    }
+
+    fn restore_joint_gains(&mut self) -> Result<()> {
+        self.last_joint_gains = None;
         Ok(())
     }
 
