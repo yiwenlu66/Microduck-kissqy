@@ -3728,6 +3728,7 @@ async fn control_loop<T: RobotIo>(
         let loop_gates = controller_host::LoopGates {
             ready: bringup == Bringup::Ready,
             torque_on: safety.confirmed_torque() == Some(true),
+            torque_unknown: bringup == Bringup::TorqueUnknown,
             powered_off,
             in_limp_fall,
             imu_warm,
@@ -3799,6 +3800,7 @@ async fn control_loop<T: RobotIo>(
         let shm_gates = controller_host::LoopGates {
             ready: bringup == Bringup::Ready,
             torque_on: safety.confirmed_torque() == Some(true),
+            torque_unknown: bringup == Bringup::TorqueUnknown,
             ..loop_gates
         };
         controller_host.publish_state_shm(

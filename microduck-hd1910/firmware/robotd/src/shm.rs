@@ -35,6 +35,8 @@ pub const STATE_FLAG_IMU_READY: u32 = 1 << 3;
 pub const STATE_FLAG_SENSORS_FRESH: u32 = 1 << 4;
 pub const STATE_FLAG_CUSTOM_ACTIVE: u32 = 1 << 5;
 pub const STATE_FLAG_LOCKSTEP_WAITING: u32 = 1 << 6;
+/// Torque state is unconfirmed following a failed power transition.
+pub const STATE_FLAG_TORQUE_UNKNOWN: u32 = 1 << 7;
 
 const MAX_SEQLOCK_RETRIES: usize = 8;
 

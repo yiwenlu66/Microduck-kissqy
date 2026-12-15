@@ -71,6 +71,8 @@ pub trait Controller {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
+    /// Reporting only: the last torque-off attempt was not confirmed.
+    Unknown,
     Limp,
     Hold,
     BuiltinPolicy,

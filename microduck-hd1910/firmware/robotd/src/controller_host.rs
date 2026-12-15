@@ -27,7 +27,7 @@ use crate::shm::{
     CmdShm, FEATURE_LOCKSTEP, FEATURE_MEASURES_LOAD, FEATURE_MEASURES_VELOCITY,
     FEATURE_PER_JOINT_GAINS, SHM_ABI_VERSION, STATE_FLAG_CUSTOM_ACTIVE, STATE_FLAG_FALLEN,
     STATE_FLAG_IMU_READY, STATE_FLAG_LOCKSTEP_WAITING, STATE_FLAG_READY, STATE_FLAG_SENSORS_FRESH,
-    STATE_FLAG_TORQUE_ON, StateShm, decode_token, encode_token, random_token, random_u64,
+    STATE_FLAG_TORQUE_ON, STATE_FLAG_TORQUE_UNKNOWN, StateShm, decode_token, encode_token, random_token, random_u64,
 };
 
 pub const ALL_JOINTS_MASK: u32 = (1u32 << NUM_JOINTS) - 1;
@@ -38,6 +38,7 @@ const DEFAULT_LOCKSTEP_DEADLINE_US: u64 = 4_000;
 
 fn mode_to_u8(mode: Mode) -> u8 {
     match mode {
+        Mode::Unknown => 5,
         Mode::Limp => 0,
         Mode::Hold => 1,
         Mode::BuiltinPolicy => 2,
@@ -53,12 +54,14 @@ fn u8_to_mode(v: u8) -> Mode {
         2 => Mode::BuiltinPolicy,
         3 => Mode::Plugin,
         4 => Mode::External,
-        _ => Mode::Limp,
+        5 => Mode::Unknown,
+        _ => Mode::Unknown,
     }
 }
 
 pub fn mode_wire_name(mode: Mode) -> &'static str {
     match mode {
+        Mode::Unknown => "unknown",
         Mode::Limp => "limp",
         Mode::Hold => "hold",
         Mode::BuiltinPolicy => "builtin-policy",
@@ -854,6 +857,7 @@ impl Controller for ExternalShmController {
 pub struct LoopGates {
     pub ready: bool,
     pub torque_on: bool,
+    pub torque_unknown: bool,
     pub powered_off: bool,
     pub in_limp_fall: bool,
     pub imu_warm: bool,
@@ -945,10 +949,12 @@ impl ControllerHost {
     }
 
     /// Current effective mode for reporting.
-    pub fn effective_mode(&self, bringup_ready: bool) -> Mode {
-        if self.custom_active {
+    pub fn effective_mode(&self, gates: LoopGates) -> Mode {
+        if gates.torque_unknown {
+            Mode::Unknown
+        } else if self.custom_active {
             self.manager.mode()
-        } else if bringup_ready {
+        } else if gates.ready || gates.torque_on {
             Mode::BuiltinPolicy
         } else {
             Mode::Limp
@@ -986,6 +992,9 @@ impl ControllerHost {
         if gates.torque_on {
             flags |= STATE_FLAG_TORQUE_ON;
         }
+        if gates.torque_unknown {
+            flags |= STATE_FLAG_TORQUE_UNKNOWN;
+        }
         if gates.fallen {
             flags |= STATE_FLAG_FALLEN;
         }
@@ -1005,7 +1014,7 @@ impl ControllerHost {
             flags |= STATE_FLAG_LOCKSTEP_WAITING;
         }
         let t_publish_ns = proto::clock::monotonic_ns();
-        let mode_code = mode_to_u8(self.effective_mode(gates.ready)) as u32;
+        let mode_code = mode_to_u8(self.effective_mode(gates)) as u32;
         let payload = StateShm::build_payload(
             plane.generation(),
             gates.tick,
@@ -1219,6 +1228,9 @@ impl ControllerHost {
                 ControlRequest::SetMode { request, reply } => {
                     if matches!(&request, ModeRequest::Limp) {
                         outcome.limp_requested = true;
+                        // If several requests arrive in one tick, the last
+                        // disarm's outcome is authoritative.
+                        outcome.torque_cut = false;
                     }
                     let result = self.handle_set_mode(
                         request,
@@ -1232,6 +1244,7 @@ impl ControllerHost {
                     if outcome.limp_requested {
                         gates.ready = false;
                         gates.torque_on = safety.confirmed_torque() == Some(true);
+                        gates.torque_unknown = !outcome.torque_cut;
                     }
                     let _ = reply.send(result);
                 }
@@ -1285,7 +1298,7 @@ impl ControllerHost {
                 }
             }
         }
-        self.publish(plane, gates.ready && !outcome.torque_cut);
+        self.publish(plane, gates);
         outcome
     }
 
@@ -1433,6 +1446,9 @@ impl ControllerHost {
         if gates.torque_on {
             flags |= STATE_FLAG_TORQUE_ON;
         }
+        if gates.torque_unknown {
+            flags |= STATE_FLAG_TORQUE_UNKNOWN;
+        }
         if gates.fallen {
             flags |= STATE_FLAG_FALLEN;
         }
@@ -1446,7 +1462,7 @@ impl ControllerHost {
             flags |= STATE_FLAG_CUSTOM_ACTIVE;
         }
         let t_recv_ns = self.external_bus.lock().unwrap().last_recv_ns;
-        let mode_code = mode_to_u8(self.effective_mode(gates.ready)) as u32;
+        let mode_code = mode_to_u8(self.effective_mode(gates)) as u32;
         rec.record(Record::build(
             gates.tick,
             t_read_ns,
@@ -1761,7 +1777,7 @@ impl ControllerHost {
                 label: Cow::Borrowed("custom_blind_hold"),
             },
         };
-        self.publish(plane, gates.ready);
+        self.publish(plane, gates);
         result
     }
 
@@ -1777,9 +1793,9 @@ impl ControllerHost {
         self.last_error = Some(err.to_owned());
     }
 
-    pub fn publish(&self, plane: &ControlPlane, bringup_ready: bool) {
+    pub fn publish(&self, plane: &ControlPlane, gates: LoopGates) {
         plane.publish_status(
-            self.effective_mode(bringup_ready),
+            self.effective_mode(gates),
             self.owned_mask(),
             self.last_error.as_deref(),
         );

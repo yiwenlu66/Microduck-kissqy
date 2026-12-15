@@ -734,6 +734,8 @@ device = "default"
             enabled = client.enable(True)
             assert enabled["accepted"], enabled
             time.sleep(0.15)
+            bus, _ = client._rpc("robot.busStatus", {})
+            assert bus["policy_enabled"], bus
             enabled_limp_start = time.monotonic_ns()
             assert client.set_mode("limp")["accepted"]
             time.sleep(2.1)
@@ -890,6 +892,27 @@ device = "default"
                 s["torque"] == 1 and s["p"] == 5 and s["d"] == 0 and s["limit"] == 1000
                 for s in st_restored["servos"]
             ), st_restored
+
+            # A failed torque readback during HOME cannot be reported as accepted
+            # or allow the HOME ramp to finish and report Ready.
+            assert client.relax()["accepted"]
+            time.sleep(0.2)
+            assert client.init()["accepted"]
+            time.sleep(0.3)
+            assert not client.read_state().ready and client.read_state().torque_on
+            ctl({"op": "fault", "kind": "missing", "id": 32, "opcode": 130, "address": 40, "count": 1})
+            rejected = client.set_mode("limp")
+            assert not rejected["accepted"] and "failed to disable torque" in rejected["reason"], rejected
+            assert rejected["mode"] != "limp", rejected
+            time.sleep(2.1)
+            uncertain = client.read_state()
+            assert not uncertain.ready and not uncertain.torque_on
+            assert uncertain.flags & (1 << 7), uncertain
+            assert uncertain.mode_name == "unknown", uncertain
+            assert client.layout()["mode"] == "unknown"
+            ctl({"op": "restore", "id": 32})
+            assert client.set_mode("limp")["accepted"]
+            assert all(s["torque"] == 0 for s in ctl({"op": "status"})["servos"])
 
         # Stop daemon + emulator and inspect the wire-level transaction log!
         stop_proc(robot_proc)
