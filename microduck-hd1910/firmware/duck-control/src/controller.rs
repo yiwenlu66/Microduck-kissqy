@@ -1,0 +1,265 @@
+//! Controller primitives. These do not own IO or arm motors; robotd must route every
+//! output through its existing safety and power gates before writing it.
+
+use crate::io::Sensors;
+use crate::model::NUM_JOINTS;
+use std::time::Duration;
+
+/// HD-1910 RAM register values, not SI PID coefficients.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gains {
+    pub kp: u8,
+    pub kd: u8,
+    pub torque_limit: u16,
+}
+
+impl Gains {
+    pub fn valid(self) -> bool {
+        (1..=32).contains(&self.kp) && self.kd <= 64 && (200..=1000).contains(&self.torque_limit)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JointCommand {
+    pub position_rad: f64,
+    pub gains: Gains,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Command {
+    pub joints: [JointCommand; NUM_JOINTS],
+}
+
+impl Command {
+    pub fn measured(state: &State) -> Option<Self> {
+        if state.sensors.positions.iter().any(|x| !x.is_finite())
+            || state.confirmed_gains.iter().any(|g| !g.valid())
+        {
+            return None;
+        }
+        Some(Self {
+            joints: std::array::from_fn(|i| JointCommand {
+                position_rad: state.sensors.positions[i],
+                gains: state.confirmed_gains[i],
+            }),
+        })
+    }
+
+    fn valid(&self) -> bool {
+        self.joints
+            .iter()
+            .all(|j| j.position_rad.is_finite() && j.gains.valid())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct State {
+    pub sensors: Sensors,
+    /// Values confirmed by the backend, never guessed from an unacknowledged write.
+    pub confirmed_gains: [Gains; NUM_JOINTS],
+    pub tick: u64,
+    pub dt: Duration,
+}
+
+pub trait Controller {
+    fn init(&mut self, _state: &State) -> Result<(), String> {
+        Ok(())
+    }
+    fn step(&mut self, state: &State) -> Result<Command, String>;
+    fn stop(&mut self) {}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Limp,
+    Hold,
+    BuiltinPolicy,
+    Plugin,
+    External,
+}
+
+/// A control-thread-owned switch. A successful switch starts with one measured
+/// frame at confirmed gains. The manager is deliberately not a replacement for
+/// Safety: its caller still owns arm, fall, watchdog, and per-joint limit gates.
+pub struct Manager {
+    mode: Mode,
+    active: Option<Box<dyn Controller>>,
+    output: Option<Command>,
+    first_frame: bool,
+    max_step_rad: f64,
+}
+
+impl Manager {
+    /// `max_step_rad` bounds each successive requested position, independently
+    /// of controller output. It must be positive and finite.
+    pub fn new(max_step_rad: f64) -> Result<Self, &'static str> {
+        if !max_step_rad.is_finite() || max_step_rad <= 0.0 {
+            return Err("max_step_rad must be positive and finite");
+        }
+        Ok(Self {
+            mode: Mode::Limp,
+            active: None,
+            output: None,
+            first_frame: false,
+            max_step_rad,
+        })
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// Select an active controller only with a complete measured pose and
+    /// confirmed gains. A failed init leaves the manager holding that pose.
+    pub fn select(
+        &mut self,
+        mode: Mode,
+        mut controller: Box<dyn Controller>,
+        state: &State,
+    ) -> Result<(), String> {
+        if !matches!(mode, Mode::BuiltinPolicy | Mode::Plugin | Mode::External) {
+            return Err("controller required only for active modes".into());
+        }
+        let measured = Command::measured(state).ok_or("invalid measured pose or gains")?;
+        self.stop_active();
+        self.mode = Mode::Hold;
+        self.output = Some(measured);
+        if let Err(e) = controller.init(state) {
+            controller.stop();
+            return Err(e);
+        }
+        self.mode = mode;
+        self.active = Some(controller);
+        self.first_frame = true;
+        Ok(())
+    }
+
+    pub fn hold(&mut self, state: &State) -> Result<(), &'static str> {
+        let measured = Command::measured(state).ok_or("invalid measured pose or gains")?;
+        self.stop_active();
+        self.mode = Mode::Hold;
+        self.output = Some(measured);
+        Ok(())
+    }
+
+    /// The caller must independently turn off torque through Safety.
+    pub fn limp(&mut self) {
+        self.stop_active();
+        self.mode = Mode::Limp;
+        self.output = None;
+    }
+
+    fn stop_active(&mut self) {
+        if let Some(mut controller) = self.active.take() {
+            controller.stop();
+        }
+        self.first_frame = false;
+    }
+
+    /// Returns None in limp. Controller failure captures measured hold; if the
+    /// measurement is unusable, limp is returned instead of inventing a target.
+    pub fn step(&mut self, state: &State) -> Result<Option<Command>, String> {
+        if self.first_frame {
+            self.first_frame = false;
+            return Ok(self.output);
+        }
+        let Some(controller) = self.active.as_mut() else {
+            return Ok(self.output);
+        };
+        let requested = match controller.step(state) {
+            Ok(command) if command.valid() => command,
+            Ok(_) => return self.fail(state, "invalid controller output".into()),
+            Err(error) => return self.fail(state, error),
+        };
+        let mut previous = self
+            .output
+            .expect("active controller has a captured output");
+        for (last, next) in previous.joints.iter_mut().zip(requested.joints) {
+            last.position_rad += (next.position_rad - last.position_rad)
+                .clamp(-self.max_step_rad, self.max_step_rad);
+            last.gains = next.gains;
+        }
+        self.output = Some(previous);
+        Ok(self.output)
+    }
+
+    fn fail(&mut self, state: &State, error: String) -> Result<Option<Command>, String> {
+        if self.hold(state).is_err() {
+            self.limp();
+        }
+        Err(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GAINS: Gains = Gains {
+        kp: 5,
+        kd: 0,
+        torque_limit: 1000,
+    };
+    fn state(pos: f64) -> State {
+        State {
+            sensors: Sensors {
+                positions: [pos; NUM_JOINTS],
+                ..Sensors::default()
+            },
+            confirmed_gains: [GAINS; NUM_JOINTS],
+            tick: 0,
+            dt: Duration::from_millis(20),
+        }
+    }
+    struct Fixed(f64);
+    impl Controller for Fixed {
+        fn step(&mut self, state: &State) -> Result<Command, String> {
+            let mut c = Command::measured(state).unwrap();
+            for j in &mut c.joints {
+                j.position_rad = self.0;
+            }
+            Ok(c)
+        }
+    }
+    #[test]
+    fn switch_starts_measured_then_slews() {
+        let mut m = Manager::new(0.1).unwrap();
+        m.select(Mode::Plugin, Box::new(Fixed(1.0)), &state(0.2))
+            .unwrap();
+        assert_eq!(
+            m.step(&state(0.2)).unwrap().unwrap().joints[0].position_rad,
+            0.2
+        );
+        assert!((m.step(&state(0.2)).unwrap().unwrap().joints[0].position_rad - 0.3).abs() < 1e-12);
+        m.select(Mode::External, Box::new(Fixed(-1.0)), &state(0.25))
+            .unwrap();
+        assert_eq!(
+            m.step(&state(0.25)).unwrap().unwrap().joints[0].position_rad,
+            0.25
+        );
+    }
+    #[test]
+    fn invalid_controller_output_holds_measured_then_limp_has_no_command() {
+        let mut m = Manager::new(0.1).unwrap();
+        m.select(Mode::Plugin, Box::new(Fixed(f64::NAN)), &state(0.2))
+            .unwrap();
+        m.step(&state(0.2)).unwrap();
+        assert!(m.step(&state(0.15)).is_err());
+        assert_eq!(m.mode(), Mode::Hold);
+        assert_eq!(
+            m.step(&state(0.1)).unwrap().unwrap().joints[0].position_rad,
+            0.15
+        );
+        m.limp();
+        assert!(m.step(&state(0.1)).unwrap().is_none());
+    }
+    #[test]
+    fn rejects_unknown_gains_and_invalid_limit() {
+        let mut s = state(0.0);
+        s.confirmed_gains[3].kp = 0;
+        let mut m = Manager::new(0.1).unwrap();
+        assert!(m.select(Mode::Plugin, Box::new(Fixed(0.0)), &s).is_err());
+        assert_eq!(m.mode(), Mode::Limp);
+        assert!(Manager::new(f64::NAN).is_err());
+    }
+}

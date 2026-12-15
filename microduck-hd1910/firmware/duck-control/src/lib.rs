@@ -10,6 +10,7 @@
 
 pub mod bno08x;
 pub mod bus;
+pub mod controller;
 pub mod fall;
 pub mod feetech;
 pub mod feetech_snapshot;
