@@ -4,7 +4,7 @@
 # Never compiles on the robot.
 #
 # Usage:
-#   tools/duck-dev/deploy.sh [<sha>]
+#   tools/duck-dev/deploy.sh [<sha>] [--mediad-only]
 #
 # Environment:
 #   DUCK_HOST       SSH target (default: radxa@10.42.0.249)
@@ -19,20 +19,37 @@ REPO_ROOT="$(git -C "$FW_DIR" rev-parse --show-toplevel)"
 HOST="${DUCK_HOST:-radxa@10.42.0.249}"
 SUDO_PW="${DUCK_SUDO_PW:-microduck}"
 BIN_DIR="${DUCK_BIN_DIR:-${CARGO_TARGET_DIR:-$FW_DIR/target}/aarch64-unknown-linux-gnu/release}"
-SHA="${1:-$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD)}"
+SHA=""
+MEDIAD_ONLY=0
+for arg in "$@"; do
+  case "$arg" in
+    --mediad-only) MEDIAD_ONLY=1 ;;
+    -h|--help) sed -n '2,12p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    --*) echo "error: unexpected flag: $arg" >&2; exit 2 ;;
+    *) [ -z "$SHA" ] || { echo "error: unexpected arg: $arg" >&2; exit 2; }; SHA="$arg" ;;
+  esac
+done
+[ -n "$SHA" ] || SHA="$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD)"
+[[ "$SHA" =~ ^[[:xdigit:]]{7,40}$ ]] || { echo "error: expected Git SHA" >&2; exit 2; }
 DEST="/opt/robot/duck-dev/${SHA}"
 
-[ -x "$BIN_DIR/robotd" ] || { echo "error: $BIN_DIR/robotd not found; run tools/duck-dev/build-cross.sh first" >&2; exit 1; }
+is_aarch64() {
+  [ -x "$BIN_DIR/$1" ] && readelf -h "$BIN_DIR/$1" 2>/dev/null | grep 'AArch64' >/dev/null
+}
 
-# Verify ELF machine is AArch64 before shipping anything to the robot.
-readelf -h "$BIN_DIR/robotd" | grep -q 'AArch64' || { echo "error: $BIN_DIR/robotd is not AArch64" >&2; exit 1; }
-
-FILES=("robotd")
-for opt in robotctl mediad; do
-  if [ -x "$BIN_DIR/$opt" ] && readelf -h "$BIN_DIR/$opt" 2>/dev/null | grep -q 'AArch64'; then
-    FILES+=("$opt")
-  fi
-done
+if [ "$MEDIAD_ONLY" -eq 1 ]; then
+  FILES=(mediad)
+  SWITCH_ARGS="--mediad-only"
+else
+  FILES=(robotd)
+  SWITCH_ARGS=""
+  for opt in robotctl mediad; do
+    if is_aarch64 "$opt"; then FILES+=("$opt"); fi
+  done
+fi
+is_aarch64 "${FILES[0]}" || {
+  echo "error: no AArch64 ${FILES[0]} in $BIN_DIR; run tools/duck-dev/build-cross.sh first" >&2; exit 1;
+}
 
 CTL_SOCK="/tmp/duck-ssh-ctl-$$"
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto -o "ControlPath=$CTL_SOCK" -o ControlPersist=60)
@@ -79,5 +96,5 @@ echo "==> Verifying SHA256 checksums on ${HOST}"
 printf '%s' "$LOCAL_SUMS" | ssh "${SSH_OPTS[@]}" "$HOST" "sha256sum -c -"
 
 echo "==> Deployed to ${HOST}:${DEST}"
-echo "    Switch to fork : tools/duck-dev/use-fork.sh ${SHA}"
-echo "    Rollback stock : tools/duck-dev/use-stock.sh"
+echo "    Switch to fork : tools/duck-dev/use-fork.sh ${SHA} ${SWITCH_ARGS}"
+echo "    Rollback stock : tools/duck-dev/use-stock.sh ${SWITCH_ARGS}"
