@@ -4052,6 +4052,7 @@ mod hd1910_transport_tests {
         imu_reserved: u8,
         identity_missing_reads: usize,
         reject_torque_off_id: Option<u8>,
+        reject_custom_gain_id: Option<u8>,
     }
     type Requests = Arc<Mutex<Vec<(u8, u8, Vec<u8>)>>>;
     struct Emulator {
@@ -4133,6 +4134,11 @@ mod hd1910_transport_tests {
                         if addr == 40
                             && row[1] == 0
                             && fault_source.lock().unwrap().reject_torque_off_id == Some(id)
+                        {
+                            continue;
+                        }
+                        if addr == 48 && len == 4
+                            && fault_source.lock().unwrap().reject_custom_gain_id == Some(id)
                         {
                             continue;
                         }
@@ -5425,6 +5431,24 @@ mod hd1910_transport_tests {
         for id in crate::model::JOINT_IDS {
             assert_eq!(&device.regs.lock().unwrap()[id as usize][48..52], &[0xe8, 0x03, 32, 0]);
         }
+    }
+
+    #[test]
+    fn custom_gain_mismatch_invalidates_cache_and_retry_rewrites_every_joint() {
+        use crate::controller::Gains;
+        let (bus, device) = emulator(false);
+        let mut io = FeetechIo::from_bus(bus, calibration()).unwrap();
+        for _ in 0..30 { io.read().unwrap(); }
+        io.set_torque(true).unwrap();
+        let gains = [Gains { kp: 6, kd: 3, torque_limit: 800 }; NUM_JOINTS];
+        device.faults.lock().unwrap().reject_custom_gain_id = Some(22);
+        assert!(io.set_joint_gains(&gains).unwrap_err().to_string().contains("ID 22"));
+        assert!(io.confirmed_custom_gains.iter().all(Option::is_none));
+        device.faults.lock().unwrap().reject_custom_gain_id = None;
+        device.writes.lock().unwrap().clear();
+        io.set_joint_gains(&gains).unwrap();
+        assert_eq!(device.writes.lock().unwrap().len(), NUM_JOINTS);
+        io.set_torque(false).unwrap();
     }
 
     #[test]
