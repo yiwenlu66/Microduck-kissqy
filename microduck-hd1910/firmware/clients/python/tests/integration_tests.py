@@ -339,6 +339,26 @@ def run_fake_suite(robotd_bin: Path) -> None:
                 assert abs(snap.transmitted_targets_rad[0] - goal[0]) < 0.01, snap.transmitted_targets_rad[0]
                 assert c1.set_mode("builtin-policy")["accepted"]
 
+            # While a custom controller owns the robot, policy/skill activation is refused
+            # outright: accepting it would arm the built-in policy to launch the instant
+            # control is handed back (REVIEW2 R3).
+            with c1.claim(mask=1, ttl_ticks=100, max_age_ticks=30) as a:
+                assert c1.set_mode("external", max_rate_rad_s=10)["accepted"]
+                enabled = c1.enable(True)
+                assert not enabled["accepted"], enabled
+                assert "custom" in enabled["reason"], enabled
+                assert c1.layout()["mode"] == "external"
+                for skill in ("kick_left", "stand_test", "roulade"):
+                    refused = c1._rpc("robot.do", {"skill": skill})[0]
+                    assert not refused["accepted"], (skill, refused)
+                    assert "custom" in (refused.get("reason") or ""), (skill, refused)
+                # Enabling never took effect, so handing back must not leave the policy armed.
+                assert c1.set_mode("builtin-policy")["accepted"]
+                time.sleep(0.2)
+                assert c1.layout()["mode"] in ("builtin-policy", "limp")
+                assert c1.layout()["owned_mask"] == 0
+                assert c1.set_mode("external")["accepted"]
+
             # A newly sequenced frame must still be fresh at publication.
             with c1.claim(mask=1, ttl_ticks=100, max_age_ticks=30) as a:
                 assert c1.set_mode("external", max_rate_rad_s=10)["accepted"]
@@ -974,6 +994,28 @@ device = "default"
                                and event.get("instruction") == "SYNC_WRITE" and event.get("address") == 42]
                 assert any(abs(row["goal_raw"] - 2019) <= 2 for event in home_writes
                            for row in event["writes"] if row["id"] == 32), home_writes
+
+            # R17 `LB`/skill activation and Start must be refused while a custom controller
+            # is active, and handback must leave the policy disabled because the enable was
+            # never accepted (REVIEW2 R3, the reproduction from the first torque-on plan).
+            with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as lease:
+                assert client.set_mode("external", max_rate_rad_s=5)["accepted"]
+                stand = client._rpc("robot.do", {"skill": "stand_test"})[0]
+                assert not stand["accepted"], stand
+                assert "custom" in (stand.get("reason") or ""), stand
+                enabled = client.enable(True)
+                assert not enabled["accepted"], enabled
+                assert "custom" in enabled["reason"], enabled
+                assert client.layout()["mode"] == "external"
+                assert client.set_mode("builtin-policy")["accepted"]
+                time.sleep(0.3)
+                bus, _ = client._rpc("robot.busStatus", {})
+                assert not bus["policy_enabled"], bus
+                assert client.read_state().mode_name in ("builtin-policy", "limp")
+                # With the policy disabled the robot holds; no stand_test has started.
+                held = client.read_state()
+                time.sleep(0.4)
+                assert abs(client.read_state().positions_rad[0] - held.positions_rad[0]) < 0.02
 
             # A rejected replacement must leave the existing external controller and gains intact.
             with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as lease:

@@ -3213,6 +3213,9 @@ async fn control_loop<T: RobotIo>(
                 if shutdown_sit.is_some() || powered_off {
                     return Err("正在关机，不能启动 LB 起身".into());
                 }
+                if controller_host.is_custom() {
+                    return Err("外部控制器正在控制机器人，请先退出自定义模式再按 LB".into());
+                }
                 if mode_requested
                     || policy_change_requested
                     || mode_change.is_some()
@@ -6115,6 +6118,12 @@ fn dispatch(
             // an evening once already.
             let result = if let Some(reason) = bus_startup_refusal(state) {
                 proto::IntentResult::refused(reason)
+            } else if state.controller_plane.status().custom_active {
+                // Refused here rather than queued: the loop drops a skill request whenever
+                // the built-in policy is not driving, and only says so in the journal.
+                proto::IntentResult::refused(
+                    "a custom controller owns the robot; leave custom mode before starting a skill",
+                )
             } else if state.feetech && p.skill == "stand_test" {
                 if let Some(index) = state
                     .policies
@@ -6461,6 +6470,14 @@ fn dispatch(
                 p.on
             };
             let starting = on && !was_enabled;
+            // A custom controller owns the motors. Accepting this would do nothing now and
+            // arm the built-in policy (or the R17 recovery skill) to start driving the
+            // moment control is handed back, which is not what the operator asked for.
+            if on && state.controller_plane.status().custom_active {
+                let reason = "cannot enable the policy while a custom controller owns the robot; leave custom mode first";
+                state.enable_refusal.store(Some(Arc::new(reason.to_owned())));
+                return proto::Response::ok(Some(id), &proto::IntentResult::refused(reason));
+            }
             if on && let Some(reason) = bus_startup_refusal(state) {
                 state.enable_refusal.store(Some(Arc::new(reason.clone())));
                 return proto::Response::ok(Some(id), &proto::IntentResult::refused(reason));
