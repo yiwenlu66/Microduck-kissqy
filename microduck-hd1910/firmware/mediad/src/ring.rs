@@ -1,11 +1,11 @@
 //! Optional GREY ring fed from the existing raw tee, never from a second camera opener.
-use duck_frame_ring::{Frame, Writer};
+use duck_frame_ring::{FrameMetadata, Writer};
 use serde::Deserialize;
 use std::{
     path::PathBuf,
     sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
+        Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -36,6 +36,7 @@ struct Active {
     writer: Writer,
     width: u32,
     height: u32,
+    sampler: LumaSampler,
     period: Duration,
     deadline: Option<Instant>,
     last_capture_ns: u64,
@@ -103,6 +104,7 @@ impl Ring {
             writer,
             width,
             height,
+            sampler: LumaSampler::new(w, h, width, height),
             period: Duration::from_secs_f64(1.0 / f64::from(fps)),
             deadline: None,
             last_capture_ns: 0,
@@ -115,25 +117,40 @@ impl Ring {
             serde_json::json!({"enabled":true, "path":path, "width":width, "height":height, "fps":fps, "format":"GREY", "timestamp":"driver-when-validated"}),
         )
     }
-    /// Called on the leaky raw-branch thread; leaves capture unblocked during configuration.
+    /// Reserve a due frame *before* mapping camera memory. The short-lived guard pins the
+    /// configuration until feed completes; configuration never blocks the capture thread.
+    pub fn frame_due(&self) -> Option<PendingFrame<'_>> {
+        if !self.running.load(Ordering::Acquire) {
+            return None;
+        }
+        let inner = self.inner.try_lock().ok()?;
+        let active = inner.active.as_ref()?;
+        let now = Instant::now();
+        if active.deadline.is_some_and(|deadline| now < deadline) {
+            return None;
+        }
+        Some(PendingFrame { inner, now })
+    }
+    pub fn allowed(&self) -> bool {
+        self.allowed.load(Ordering::Acquire)
+    }
+}
+
+pub struct PendingFrame<'a> {
+    inner: MutexGuard<'a, Inner>,
+    now: Instant,
+}
+impl PendingFrame<'_> {
+    /// Called on the leaky raw-branch thread after its one read-only mapping succeeds.
     pub fn feed(
-        &self,
+        mut self,
         source: &[u8],
         width: u32,
         height: u32,
         stride: usize,
         timestamp: (u64, u32),
     ) {
-        let Ok(mut inner) = self.inner.try_lock() else {
-            return;
-        };
-        let Some(active) = inner.active.as_mut() else {
-            return;
-        };
-        let now = Instant::now();
-        if active.deadline.is_some_and(|deadline| now < deadline) {
-            return;
-        }
+        let active = self.inner.active.as_mut().unwrap();
         if !active.priority_set {
             // Linux setpriority with who=0 affects only this GStreamer raw-queue thread.
             if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) } != 0 {
@@ -156,17 +173,12 @@ impl Ring {
             }
             active.priority_set = true;
         }
-        if stride < width as usize * 2 || source.len() < stride.saturating_mul(height as usize) {
+        if (width, height) != active.sampler.source_size
+            || stride < width as usize * 2
+            || source.len() < stride.saturating_mul(height as usize)
+        {
             tracing::warn!("invalid raw frame stride/length");
             return;
-        }
-        let mut data = vec![0; (active.width * active.height) as usize];
-        for y in 0..active.height as usize {
-            let row = y * height as usize / active.height as usize * stride;
-            for x in 0..active.width as usize {
-                data[y * active.width as usize + x] =
-                    source[row + (x * width as usize / active.width as usize) * 2 + 1];
-            }
         }
         let timestamp = if timestamp.1 == duck_frame_ring::TIMESTAMP_DRIVER
             && timestamp.0 <= active.last_capture_ns
@@ -175,8 +187,7 @@ impl Ring {
         } else {
             timestamp
         };
-        let frame = Frame {
-            sequence: 0,
+        let frame = FrameMetadata {
             capture_ns: timestamp.0,
             exposure_start_ns: 0,
             exposure_end_ns: 0,
@@ -187,17 +198,18 @@ impl Ring {
             exposure_lines: 0,
             gain: 0,
             timestamp_flags: timestamp.1,
-            data,
         };
-        match active.writer.write(&frame) {
+        match active.writer.write_with(&frame, |pixels| {
+            active.sampler.sample(source, stride, pixels);
+        }) {
             Ok(_) => {
                 if timestamp.1 == duck_frame_ring::TIMESTAMP_DRIVER {
                     active.last_capture_ns = timestamp.0;
                 }
-                let deadline = active.deadline.unwrap_or(now);
+                let deadline = active.deadline.unwrap_or(self.now);
                 let next = deadline + active.period;
-                active.deadline = Some(if next <= now {
-                    now + active.period
+                active.deadline = Some(if next <= self.now {
+                    self.now + active.period
                 } else {
                     next
                 });
@@ -205,17 +217,80 @@ impl Ring {
             Err(error) => tracing::error!(%error, "frame ring write failed"),
         }
     }
-    pub fn enabled(&self) -> bool {
-        self.running.load(Ordering::Acquire)
+}
+
+/// Nearest-neighbour luma extraction, with divisions paid only on configuration. Rows not
+/// selected by the output are never read. Pixels go straight to the byte-atomic ring payload.
+struct LumaSampler {
+    source_size: (u32, u32),
+    columns: Vec<usize>,
+    rows: Vec<usize>,
+}
+impl LumaSampler {
+    fn new(width: u32, height: u32, out_width: u32, out_height: u32) -> Self {
+        Self {
+            source_size: (width, height),
+            columns: (0..out_width as usize)
+                .map(|x| x * width as usize / out_width as usize * 2 + 1)
+                .collect(),
+            rows: (0..out_height as usize)
+                .map(|y| y * height as usize / out_height as usize)
+                .collect(),
+        }
     }
-    pub fn allowed(&self) -> bool {
-        self.allowed.load(Ordering::Acquire)
+    fn sample(&self, source: &[u8], stride: usize, pixels: &[AtomicU8]) {
+        for (dst, &row) in pixels.chunks_exact(self.columns.len()).zip(&self.rows) {
+            let src = &source[row * stride..(row + 1) * stride];
+            for (pixel, &column) in dst.iter().zip(&self.columns) {
+                pixel.store(src[column], Ordering::Relaxed);
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn luma_sampler_matches_reference_for_fractional_integer_and_padded_rows() {
+        let mut cases = vec![(1280, 720, 960, 540), (1280, 720, 640, 360)];
+        for width in [2, 4, 6, 10, 16] {
+            for height in [1, 3, 8] {
+                for out_width in 1..=width {
+                    for out_height in 1..=height {
+                        cases.push((width, height, out_width, out_height));
+                    }
+                }
+            }
+        }
+        for (width, height, out_width, out_height) in cases {
+            for padding in [0, 16] {
+                let stride = width as usize * 2 + padding;
+                // Distinct chroma/luma and padding values expose wrong byte and row choices.
+                let source: Vec<u8> = (0..stride * height as usize)
+                    .map(|i| ((i * 73 + i / stride * 17) % 251) as u8)
+                    .collect();
+                let pixels: Vec<AtomicU8> = (0..out_width * out_height)
+                    .map(|_| AtomicU8::new(0))
+                    .collect();
+                LumaSampler::new(width, height, out_width, out_height)
+                    .sample(&source, stride, &pixels);
+                for y in 0..out_height as usize {
+                    for x in 0..out_width as usize {
+                        let expected = source[y * height as usize / out_height as usize * stride
+                            + (x * width as usize / out_width as usize) * 2
+                            + 1];
+                        assert_eq!(
+                            pixels[y * out_width as usize + x].load(Ordering::Relaxed),
+                            expected,
+                            "{width}x{height}->{out_width}x{out_height}, padding={padding}, ({x},{y})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn fake_uyvy_source_is_decimated_and_ring_can_be_disabled() {
         let dir = tempfile::tempdir().unwrap();
@@ -247,7 +322,31 @@ mod tests {
         )
         .unwrap();
         let source: Vec<u8> = (0..16).flat_map(|y| [128, y]).collect();
-        ring.feed(&source, 4, 4, 8, (0, duck_frame_ring::TIMESTAMP_UNKNOWN));
+        // A failed map (dropped reservation) must not consume the next publication deadline.
+        drop(ring.frame_due().unwrap());
+        let reader = duck_frame_ring::Reader::open(&path).unwrap();
+        ring.frame_due().unwrap().feed(
+            &source[..8],
+            4,
+            4,
+            8,
+            (0, duck_frame_ring::TIMESTAMP_UNKNOWN),
+        );
+        assert!(reader.latest().is_none(), "invalid source must not publish");
+        ring.frame_due()
+            .unwrap()
+            .feed(&source, 4, 4, 8, (0, duck_frame_ring::TIMESTAMP_UNKNOWN));
+        {
+            let mut inner = ring.inner.lock().unwrap();
+            let active = inner.active.as_mut().unwrap();
+            assert!(active.deadline.is_some());
+            // Keep the rate-gate assertion independent of test-thread preemption.
+            active.deadline = Some(Instant::now() + Duration::from_secs(3600));
+        }
+        assert!(
+            ring.frame_due().is_none(),
+            "early frames must not even be mapped"
+        );
         let f = duck_frame_ring::Reader::open(&path)
             .unwrap()
             .latest()
@@ -267,5 +366,6 @@ mod tests {
         )
         .unwrap();
         assert!(!path.exists());
+        assert!(ring.frame_due().is_none());
     }
 }

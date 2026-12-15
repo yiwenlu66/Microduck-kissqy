@@ -101,6 +101,38 @@ pub struct Frame {
     pub data: Vec<u8>,
 }
 
+/// Metadata for a producer that generates pixels directly into a ring slot.
+/// The writer assigns the sequence; payload length is `stride * height`.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameMetadata {
+    pub capture_ns: u64,
+    pub exposure_start_ns: u64,
+    pub exposure_end_ns: u64,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub format: u32,
+    pub exposure_lines: u32,
+    pub gain: u32,
+    pub timestamp_flags: u32,
+}
+impl From<&Frame> for FrameMetadata {
+    fn from(frame: &Frame) -> Self {
+        Self {
+            capture_ns: frame.capture_ns,
+            exposure_start_ns: frame.exposure_start_ns,
+            exposure_end_ns: frame.exposure_end_ns,
+            width: frame.width,
+            height: frame.height,
+            stride: frame.stride,
+            format: frame.format,
+            exposure_lines: frame.exposure_lines,
+            gain: frame.gain,
+            timestamp_flags: frame.timestamp_flags,
+        }
+    }
+}
+
 fn u32_at(b: &[u8], off: usize) -> u32 {
     u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
 }
@@ -179,6 +211,25 @@ impl Writer {
                 "frame length must equal stride * height and fit capacity",
             ));
         }
+        self.write_with(&FrameMetadata::from(frame), |pixels| {
+            for (dst, src) in pixels.iter().zip(&frame.data) {
+                dst.store(*src, Ordering::Relaxed);
+            }
+        })
+    }
+    /// Fill all payload bytes while the slot is odd, then publish once. The callback must
+    /// initialize every byte. Byte atomics preserve compatibility with concurrent v2 readers;
+    /// a normal mutable byte slice or wider atomic stores would introduce data races.
+    /// A panicking callback leaves the slot odd (unpublished) and does not advance sequence.
+    pub fn write_with(
+        &mut self,
+        frame: &FrameMetadata,
+        fill: impl FnOnce(&[AtomicU8]),
+    ) -> io::Result<u64> {
+        let len = (frame.stride as usize)
+            .checked_mul(frame.height as usize)
+            .filter(|len| *len <= self.capacity)
+            .ok_or_else(|| invalid("frame must fit capacity"))?;
         if self.next > u64::MAX / 2 {
             return Err(invalid("sequence exhausted"));
         }
@@ -204,7 +255,17 @@ impl Writer {
             h[off..off + 4].copy_from_slice(&v.to_le_bytes());
         }
         self.map.put(off + 8, &h);
-        self.map.put(off + SLOT_HEADER, &frame.data);
+        let pixels = unsafe {
+            std::slice::from_raw_parts(
+                self.map
+                    .p
+                    .as_ptr()
+                    .add(off + SLOT_HEADER)
+                    .cast::<AtomicU8>(),
+                len,
+            )
+        };
+        fill(pixels);
         self.map.seq(off).store(seq * 2, Ordering::Release);
         self.next += 1;
         Ok(seq)
@@ -297,6 +358,66 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn generated_payload_is_published_once_and_panic_stays_unpublished() {
+        let path =
+            std::env::temp_dir().join(format!("duck-frame-ring-fill-{}", std::process::id()));
+        let mut writer = Writer::create(&path, 2, 4).unwrap();
+        let reader = Reader::open(&path).unwrap();
+        let metadata = FrameMetadata {
+            capture_ns: 123,
+            exposure_start_ns: 0,
+            exposure_end_ns: 0,
+            width: 4,
+            height: 1,
+            stride: 4,
+            format: u32::from_le_bytes(*b"GREY"),
+            exposure_lines: 0,
+            gain: 0,
+            timestamp_flags: TIMESTAMP_DRIVER,
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            writer
+                .write_with(&metadata, |pixels| {
+                    pixels[0].store(99, Ordering::Relaxed);
+                    panic!("partial producer");
+                })
+                .unwrap();
+        }));
+        assert!(result.is_err());
+        assert!(reader.latest().is_none());
+        assert_eq!(
+            writer
+                .write_with(&metadata, |pixels| {
+                    assert!(reader.latest().is_none(), "in-progress slot must be odd");
+                    for (i, pixel) in pixels.iter().enumerate() {
+                        pixel.store(i as u8, Ordering::Relaxed);
+                    }
+                })
+                .unwrap(),
+            1
+        );
+        let frame = reader.latest().unwrap();
+        assert_eq!(frame.sequence, 1);
+        assert_eq!(frame.capture_ns, 123);
+        assert_eq!(frame.timestamp_flags, TIMESTAMP_DRIVER);
+        assert_eq!(frame.data, [0, 1, 2, 3]);
+        assert!(
+            writer
+                .write_with(
+                    &FrameMetadata {
+                        height: 2,
+                        ..metadata
+                    },
+                    |_| unreachable!()
+                )
+                .is_err()
+        );
+        drop(writer);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("lock"));
+    }
+
     #[test]
     fn odd_and_mismatched_slots_are_rejected() {
         let path =

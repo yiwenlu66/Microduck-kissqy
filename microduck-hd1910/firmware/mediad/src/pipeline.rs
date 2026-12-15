@@ -1307,19 +1307,21 @@ fn wire_frames(
                 let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                 let requested = frames.take_request();
                 #[cfg(target_os = "linux")]
-                let ring_enabled = frames.0.ring.enabled();
+                let ring_frame = frames.0.ring.frame_due();
+                #[cfg(target_os = "linux")]
+                let ring_due = ring_frame.is_some();
                 #[cfg(not(target_os = "linux"))]
-                let ring_enabled = false;
-                if !requested && !ring_enabled {
+                let ring_due = false;
+                if !requested && !ring_due {
                     return Ok(gst::FlowSuccess::Ok);
                 }
                 let Some(buffer) = sample.buffer() else {
                     return Ok(gst::FlowSuccess::Ok);
                 };
-                // `UYVY` is a single plane, so this maps without merging anything — unlike the
-                // `NM12` this used to carry, where mapping silently copied two non-contiguous
-                // planes into one block. The `to_vec` below is still a copy, and still the only
-                // one on this branch.
+                // The tee/queue retain buffer references, not pixel copies. Discard ring-only
+                // frames before this read map (including DMA-BUF cache synchronization).
+                // UYVY is a single memory, unlike NM12's merging map. Only a raw-frame request
+                // needs the full-resolution to_vec below; the ring generates its slot in place.
                 let Ok(map) = buffer.map_readable() else {
                     // A buffer that will not map is not worth failing the pipeline over — the next
                     // one is a frame away, and this branch is advisory by design. The request has
@@ -1330,17 +1332,14 @@ fn wire_frames(
                     return Ok(gst::FlowSuccess::Ok);
                 };
                 #[cfg(target_os = "linux")]
-                if ring_enabled {
+                if let Some(ring_frame) = ring_frame {
                     let stride = buffer
                         .meta::<gstreamer_video::VideoMeta>()
                         .and_then(|m| m.stride().first().copied())
                         .and_then(|s| usize::try_from(s).ok())
                         .unwrap_or(width as usize * 2);
                     let timestamp = capture_timestamp(&sample, sink, timestamp_guard.as_deref());
-                    frames
-                        .0
-                        .ring
-                        .feed(map.as_slice(), width, height, stride, timestamp);
+                    ring_frame.feed(map.as_slice(), width, height, stride, timestamp);
                 }
                 if !requested {
                     return Ok(gst::FlowSuccess::Ok);
