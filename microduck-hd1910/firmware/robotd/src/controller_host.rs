@@ -719,6 +719,10 @@ impl ExternalBus {
         self.book = LeaseBook::default();
         self.leases.clear();
         self.active_mask = 0;
+        // The sync mode belongs to the external session that requested it. Leaving the
+        // session must not leave a later, unrelated client with a lockstep default whose
+        // frames it never intends to address to a specific tick.
+        self.default_sync_mode = SyncMode::LatestWins;
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
     }
 

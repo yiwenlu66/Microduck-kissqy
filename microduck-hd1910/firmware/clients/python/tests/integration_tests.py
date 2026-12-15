@@ -72,6 +72,86 @@ def wait_socket(path: Path, proc: subprocess.Popen[object], timeout_s: float = 1
     raise TimeoutError(f"socket {path} did not appear within {timeout_s}s")
 
 
+def run_lockstep_sine(
+    sock: Path,
+    read_state,
+    joint: int,
+    *,
+    amp: float = 0.2,
+    kp: int = 8,
+    duration: float = 1.2,
+) -> dict:
+    """Run `duckctrl.examples.sine_hold --sync lockstep` as its own process.
+
+    This is the documented client contract exercised for real: the example reads
+    `snap.tick` and writes the frame that targets it, so the robotd tick a client can
+    see must be the tick the motor loop is still waiting for. While it runs, sample the
+    state region and record, per completed tick, whether the lease's command was the one
+    applied (`confirmed_kp == kp`) and how long the sensor read preceded the post-apply
+    publication, which bounds the lockstep wait for that tick.
+    """
+    env = {**os.environ, "PYTHONPATH": str(PYTHON_DIR)}
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "duckctrl.examples.sine_hold",
+            "--socket",
+            str(sock),
+            "--joint",
+            str(joint),
+            "--amp",
+            str(amp),
+            "--kp",
+            str(kp),
+            "--sync",
+            "lockstep",
+            "--duration",
+            str(duration),
+        ],
+        cwd=str(FW_DIR),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    ticks: dict[int, dict] = {}
+    try:
+        while proc.poll() is None:
+            try:
+                snap = read_state()
+            except TimeoutError:
+                # The producer only holds the slot open for the duration of one payload
+                # copy; a reader that lands inside it must retry, not fail the run.
+                continue
+            if snap is None or not snap.tick:
+                time.sleep(0.002)
+                continue
+            # A tick's own apply is the post-apply publication; the sensor-stage frame for
+            # the tick carries the *previous* tick's applied outcome.
+            if snap.applied_tick == snap.tick and snap.tick not in ticks:
+                ticks[snap.tick] = {
+                    "kp": snap.confirmed_kp[joint],
+                    "lag_ns": snap.t_publish_ns - snap.t_read_ns,
+                    "target": snap.transmitted_targets_rad[joint],
+                }
+    finally:
+        try:
+            output, _ = proc.communicate(timeout=20)
+        except subprocess.TimeoutExpired:
+            stop_proc(proc)
+            output = ""
+    targets = [row["target"] for row in ticks.values()]
+    return {
+        "rc": proc.returncode,
+        "output": output or "",
+        "ticks": len(ticks),
+        "applied": sum(1 for row in ticks.values() if row["kp"] == kp),
+        "lags_ns": sorted(row["lag_ns"] for row in ticks.values()),
+        "span": (max(targets) - min(targets)) if targets else 0.0,
+    }
+
+
 class StateSubscriber:
     """Separate Unix socket subscribed to `robot.state` notifications."""
 
@@ -227,6 +307,24 @@ def run_fake_suite(robotd_bin: Path) -> None:
                 snap = c1.read_state()
                 assert (snap.confirmed_kp[0], snap.confirmed_kd[0], snap.confirmed_torque_limit[0]) == (5, 0, 1000)
                 assert c1.set_mode("builtin-policy")["accepted"]
+
+            # Lockstep: the example controller writes the frame for the tick it can see,
+            # so that tick must be published before the motor thread waits for it, and the
+            # wait must end when the frame arrives rather than burning its whole budget.
+            lockstep = run_lockstep_sine(sock, c1.read_state, 7, amp=0.2, kp=8, duration=1.2)
+            assert lockstep["rc"] == 0, lockstep
+            assert "cleanly released lease" in lockstep["output"], lockstep["output"]
+            assert lockstep["ticks"] >= 30, lockstep
+            assert lockstep["applied"] * 10 >= lockstep["ticks"] * 8, lockstep
+            assert lockstep["span"] > 0.15, lockstep
+            lags = lockstep["lags_ns"]
+            assert lags[len(lags) // 2] < 2_500_000, (
+                f"median sensor->post-apply publication lag {lags[len(lags) // 2] / 1e6:.3f} ms "
+                "is the whole 4 ms lockstep deadline: the wait is not returning when the frame arrives"
+            )
+            print(f"    lockstep sine: {lockstep['applied']}/{lockstep['ticks']} ticks applied, "
+                  f"median lag {lags[len(lags)//2]/1e6:.3f} ms, span {lockstep['span']:.3f} rad")
+            assert c1.set_mode("builtin-policy")["accepted"]
 
             # A second lease's short age must not invalidate the first lease.
             with c1.claim(mask=1, ttl_ticks=100, max_age_ticks=30) as a, \
@@ -925,6 +1023,44 @@ device = "default"
                 if policy_enabled:
                     assert client.enable(False)["accepted"]
                     time.sleep(1.0)
+
+            # Lockstep against the real Feetech backend: the example controller must reach
+            # the wire (register 48 gains and register 42 goals on ID 32) and the motor
+            # thread's wait must end when the frame arrives.
+            lockstep_start = time.monotonic_ns()
+            lockstep = run_lockstep_sine(sock, client.read_state, 7, amp=0.2, kp=8, duration=1.2)
+            lockstep_end = time.monotonic_ns()
+            assert lockstep["rc"] == 0, lockstep
+            assert lockstep["ticks"] >= 25, lockstep
+            assert lockstep["applied"] * 10 >= lockstep["ticks"] * 8, lockstep
+            assert lockstep["span"] > 0.15, lockstep
+            lags = lockstep["lags_ns"]
+            assert lags[len(lags) // 2] < 3_500_000, (
+                f"median sensor->post-apply publication lag {lags[len(lags) // 2] / 1e6:.3f} ms "
+                "is the whole 4 ms lockstep deadline"
+            )
+            lockstep_events = [json.loads(line) for line in wire_log.read_text().splitlines()
+                               if line.strip()]
+            lockstep_goals = {
+                row["goal_raw"]
+                for event in lockstep_events
+                if lockstep_start <= event.get("monotonic_ns", 0) <= lockstep_end
+                and event.get("instruction") == "SYNC_WRITE" and event.get("address") == 42
+                for row in event["writes"] if row["id"] == 32
+            }
+            lockstep_gains = [
+                row["data"]
+                for event in lockstep_events
+                if lockstep_start <= event.get("monotonic_ns", 0) <= lockstep_end
+                and event.get("instruction") == "SYNC_WRITE" and event.get("address") == 48
+                for row in event["writes"] if row["id"] == 32
+            ]
+            assert len(lockstep_goals) >= 5, lockstep_goals
+            assert any(data[2] == 8 for data in lockstep_gains), lockstep_gains
+            print(f"    lockstep sine (feetech): {lockstep['applied']}/{lockstep['ticks']} ticks applied, "
+                  f"median lag {lags[len(lags)//2]/1e6:.3f} ms, {len(lockstep_goals)} distinct ID32 goals")
+            assert client.set_mode("builtin-policy")["accepted"]
+            time.sleep(0.3)
 
             # A short-age disjoint lease must not shorten another owner's command lifetime.
             with client.claim(1 << 7, ttl_ticks=200, max_age_ticks=100) as a, \

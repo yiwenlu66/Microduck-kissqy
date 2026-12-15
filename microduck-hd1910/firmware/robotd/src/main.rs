@@ -3805,14 +3805,30 @@ async fn control_loop<T: RobotIo>(
         controller_host.service_gain_restore(&mut safety);
         let custom_mode = controller_host.is_custom();
 
-        // Publish state to shared memory after reading sensors and draining mode/lease
-        // changes, then optionally wait up to the bounded lockstep deadline.
+        // Publish the sensor snapshot for this tick *before* waiting for a lockstep
+        // command that targets it. A lockstep client reads `snap.tick` and writes the
+        // frame for that same tick, so the tick it can see must be the one still to
+        // come; publishing only after the apply advertised tick T-1 for the whole wait
+        // window and made every conforming frame stale-on-arrival. The command outcome
+        // carried here is the previous tick's, whose `applied_tick` identifies exactly
+        // which frame it describes; the post-apply publication below replaces it with
+        // this tick's outcome.
         let shm_gates = controller_host::LoopGates {
             ready: bringup == Bringup::Ready,
             torque_on: safety.confirmed_torque() == Some(true),
             torque_unknown: bringup == Bringup::TorqueUnknown,
             ..loop_gates
         };
+        let prior_outcome = command_outcome;
+        controller_host.publish_state_shm(
+            &state.controller_plane,
+            &safety,
+            sensors.as_ref(),
+            fresh.is_some(),
+            sensors_read_ns,
+            prior_outcome,
+            shm_gates,
+        );
         controller_host.wait_lockstep_if_needed(loop_gates.tick, tick_start, period);
 
         let driving = !custom_mode
@@ -11777,6 +11793,64 @@ mod controller_wiring_tests {
 
     struct SharedIo(Arc<std::sync::Mutex<FakeIo>>, Arc<AtomicBool>, Arc<std::sync::Mutex<Vec<(Instant, [f64; NUM_JOINTS])>>>);
 
+    /// Test-only read-only view of robotd's published state slot, performing the same
+    /// seqlock read `duckctrl.StateReader` does — what a lockstep client actually sees.
+    struct StateProbe {
+        base: *mut u8,
+    }
+    impl StateProbe {
+        fn open(path: &str) -> Self {
+            use std::os::fd::AsRawFd;
+            let file = std::fs::File::open(path).expect("state shm exists");
+            let len = std::mem::size_of::<shm::StateRegion>();
+            let base = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            assert_ne!(base, libc::MAP_FAILED);
+            Self {
+                base: base.cast::<u8>(),
+            }
+        }
+        fn read(&self) -> shm::StatePayload {
+            let slot = std::mem::offset_of!(shm::StateRegion, slot);
+            let payload_at = slot + std::mem::offset_of!(shm::StateSlot, payload);
+            let seq_at = self.base.wrapping_add(slot).cast::<AtomicU64>();
+            for _ in 0..64 {
+                let before = unsafe { (*seq_at).load(Ordering::Acquire) };
+                if before == 0 || before % 2 == 1 {
+                    continue;
+                }
+                std::sync::atomic::fence(Ordering::Acquire);
+                let payload = unsafe {
+                    std::ptr::read_unaligned(self.base.wrapping_add(payload_at).cast::<shm::StatePayload>())
+                };
+                std::sync::atomic::fence(Ordering::Acquire);
+                let after = unsafe { (*seq_at).load(Ordering::Acquire) };
+                if before == after {
+                    return payload;
+                }
+            }
+            panic!("state seqlock never settled");
+        }
+    }
+    impl Drop for StateProbe {
+        fn drop(&mut self) {
+            unsafe {
+                libc::munmap(
+                    self.base.cast::<libc::c_void>(),
+                    std::mem::size_of::<shm::StateRegion>(),
+                );
+            }
+        }
+    }
+
     impl RobotIo for SharedIo {
         fn read(&mut self) -> duck_control::io::Result<duck_control::Sensors> {
             self.0.lock().unwrap().read()
@@ -12381,4 +12455,239 @@ mod controller_wiring_tests {
         state.shutdown.store(true, Ordering::Relaxed);
         handle.await.unwrap();
     }
+
+
+    /// A lockstep client reads the published tick and writes the frame *for that tick*.
+    /// The state for tick T must therefore be visible before the loop waits for T's
+    /// command: publishing only after the apply advertised tick T-1 for the whole wait
+    /// window, so every conforming frame was rejected forever.
+    ///
+    /// The client runs on its own OS thread, as a real external process does: a client
+    /// sharing robotd's executor thread could never answer inside the tick at all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lockstep_applies_a_frame_written_for_the_published_tick() {
+        use std::os::fd::AsRawFd;
+
+        let mut params = Params::default();
+        params.policy.enabled = false;
+        params.audio.enabled = false;
+        let state = Arc::new(RobotState::new(
+            &params,
+            Path::new("/test/robotd.toml"),
+            false,
+            false,
+        ));
+        let intents = Arc::new(Intents::new());
+        let io = Arc::new(std::sync::Mutex::new(FakeIo::at(DEFAULT_POSITION)));
+        let handle = tokio::spawn(control_loop(
+            SharedIo(
+                Arc::clone(&io),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(std::sync::Mutex::new(Vec::new())),
+            ),
+            Arc::clone(&state),
+            Arc::clone(&intents),
+            params,
+            PathBuf::from("/nonexistent/robotd.toml"),
+            Duration::from_millis(5),
+            Arc::new(|| {}),
+        ));
+
+        intents.request_init();
+        let deadline = Instant::now() + HOME_RAMP + Duration::from_secs(2);
+        while !state.homed.load(Ordering::Relaxed) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(state.homed.load(Ordering::Relaxed));
+
+        let layout = state.controller_plane.layout();
+        let claim = state
+            .controller_plane
+            .claim(proto::ControllerClaimParams {
+                mask: 0b1,
+                ttl_ticks: 400,
+                max_age_ticks: Some(20),
+                max_age_ms: None,
+                sync_mode: Some("lockstep".into()),
+                lockstep_deadline_us: Some(4000),
+            })
+            .await;
+        assert!(claim.result.accepted, "{:?}", claim.result);
+        let tok = shm::decode_token(claim.result.token.as_deref().unwrap()).unwrap();
+        let lease_gen = claim.result.lease_generation.unwrap();
+        let cmd_fd = claim.cmd_fd.expect("expected command memfd");
+        let mode = state
+            .controller_plane
+            .set_mode(controller_host::ModeRequest::External {
+                max_rate_rad_s: Some(10.0),
+                sync_mode: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(mode.mode, CtrlMode::External);
+
+        struct Feed {
+            attempts: u64,
+            accepted: u64,
+            sensor_first: u64,
+            wait_deltas: Vec<u64>,
+            ticks_before: u64,
+            ticks_after: u64,
+            missed_before: u64,
+            missed_after: u64,
+        }
+
+        let ticks = Arc::clone(&state);
+        let path = layout.state_path.clone();
+        let feed = std::thread::spawn(move || {
+            let len = std::mem::size_of::<shm::CmdRegion>();
+            let mapped = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    cmd_fd.as_raw_fd(),
+                    0,
+                )
+            };
+            assert_ne!(mapped, libc::MAP_FAILED);
+            let region = mapped.cast::<shm::CmdRegion>();
+            let write_cmd = |seq_num: u64, target_tick: u64| unsafe {
+                let payload = shm::CmdPayload {
+                    command_seq: seq_num,
+                    lease_generation: lease_gen,
+                    target_tick,
+                    t_client_ns: proto::clock::monotonic_ns().max(1),
+                    mask: 0b1,
+                    flags: 0,
+                    token: tok,
+                    positions_rad: [0.35; NUM_JOINTS],
+                    kp: [11; 16],
+                    kd: [0; 16],
+                    torque_limit: [1000; 16],
+                    reserved: [0; 1],
+                };
+                let s = &*std::ptr::addr_of!((*region).slot.seq);
+                let cur = s.load(Ordering::Relaxed);
+                s.store(cur.wrapping_add(1), Ordering::Release);
+                std::sync::atomic::fence(Ordering::Release);
+                std::ptr::write_volatile(std::ptr::addr_of_mut!((*region).slot.payload), payload);
+                std::sync::atomic::fence(Ordering::Release);
+                s.store(cur.wrapping_add(2), Ordering::Release);
+            };
+
+            let probe = StateProbe::open(&path);
+            let mut out = Feed {
+                attempts: 0,
+                accepted: 0,
+                sensor_first: 0,
+                wait_deltas: Vec::new(),
+                ticks_before: ticks.ticks.load(Ordering::Relaxed),
+                ticks_after: 0,
+                missed_before: ticks.missed.load(Ordering::Relaxed),
+                missed_after: 0,
+            };
+            let mut seq = 0u64;
+            let mut fed_tick = 0u64;
+            // The sensor-stage publication is the one whose carried outcome is NOT this
+            // tick's: the loop cannot have applied a command for a tick before it waited
+            // for it. Its twin with `applied_tick == tick` is the post-apply publication.
+            let mut pre: Option<(u64, u64)> = None; // (tick, t_publish_ns)
+            let mut applied_seen = 0u64;
+            let until = Instant::now() + Duration::from_millis(250);
+            while Instant::now() < until {
+                let frame = probe.read();
+                if frame.tick == 0 {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                if frame.command.applied_tick == frame.tick {
+                    if frame.tick != applied_seen {
+                        applied_seen = frame.tick;
+                        // A tick whose command was the lease's was applied at kp 11; a
+                        // rejected tick falls back to the captured hold at firmware P.
+                        if frame.confirmed_kp[0] == 11 {
+                            out.accepted += 1;
+                        }
+                    }
+                    if let Some((tick, pre_ns)) = pre.take() {
+                        if tick == frame.tick {
+                            out.wait_deltas.push(frame.t_publish_ns.saturating_sub(pre_ns));
+                        }
+                    }
+                } else {
+                    if pre.map(|(tick, _)| tick) != Some(frame.tick) {
+                        out.sensor_first += 1;
+                        pre = Some((frame.tick, frame.t_publish_ns));
+                    }
+                    if frame.tick != fed_tick {
+                        fed_tick = frame.tick;
+                        seq += 1;
+                        write_cmd(seq, frame.tick);
+                        out.attempts += 1;
+                    }
+                }
+                std::hint::spin_loop();
+            }
+            unsafe { libc::munmap(mapped, len) };
+            out.ticks_after = ticks.ticks.load(Ordering::Relaxed);
+            out.missed_after = ticks.missed.load(Ordering::Relaxed);
+            out
+        });
+        let feed = tokio::task::spawn_blocking(move || feed.join().expect("feed thread"))
+            .await
+            .unwrap();
+
+        assert!(
+            feed.attempts >= 20,
+            "client never saw advancing ticks: {} attempts",
+            feed.attempts
+        );
+        assert!(
+            feed.sensor_first >= 10,
+            "only {} sensor-stage publications were observed: the tick is not published before the lockstep wait",
+            feed.sensor_first
+        );
+        assert!(
+            feed.accepted * 10 >= feed.attempts * 8,
+            "lockstep frames were rejected: {}/{} ticks carried the lease's command for the tick they targeted",
+            feed.accepted,
+            feed.attempts
+        );
+        assert!(
+            feed.wait_deltas.len() >= 10,
+            "too few complete publication pairs to measure the wait: {}",
+            feed.wait_deltas.len()
+        );
+        let mut sorted = feed.wait_deltas.clone();
+        sorted.sort_unstable();
+        let median = sorted[sorted.len() / 2];
+        assert!(
+            median < 1_500_000,
+            "median wait+apply {median} ns is most of the 4000 us lockstep budget: the wait is not returning when the frame arrives"
+        );
+        assert!(
+            feed.ticks_after >= feed.ticks_before + 40,
+            "lockstep wait stalled the motor loop: {} ticks in 250 ms at a 5 ms period",
+            feed.ticks_after - feed.ticks_before
+        );
+        assert_eq!(
+            feed.missed_after, feed.missed_before,
+            "lockstep wait cost the loop a deadline"
+        );
+        {
+            let guard = io.lock().unwrap();
+            assert!(
+                (guard.last_written.unwrap().positions[0] - 0.35).abs() < 1e-6,
+                "joint 0 should track the lockstep target: {:?}",
+                guard.last_written.unwrap().positions[0]
+            );
+            assert_eq!(guard.last_joint_gains.unwrap()[0].kp, 11);
+        }
+
+        state.shutdown.store(true, Ordering::Relaxed);
+        handle.await.unwrap();
+    }
+
 }
