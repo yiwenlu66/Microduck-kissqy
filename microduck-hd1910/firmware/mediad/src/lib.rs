@@ -69,3 +69,6 @@ pub mod detect;
 /// camera-sized replies. `npu-bringup.md` §"media.frame".
 #[cfg(any(target_os = "linux", feature = "gstreamer"))]
 pub mod frame;
+
+#[cfg(target_os = "linux")]
+mod ring;

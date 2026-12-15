@@ -1,0 +1,21 @@
+# duckframes (experimental)
+
+This is a shared GREY image ring fed by mediad's existing UYVY appsink. It is disabled by default. **This version does not provide capture/exposure timestamps:** all timing and control fields are zero (unknown); do not use it for camera/state alignment. The 960x540/15 fps CPU cost and coexistence with real WebRTC and the detector have not been measured.
+
+Start mediad with `--frame-ring-path /dev/shm/duckframes.ring`. On its local `media.frame` Unix socket, send one JSON line:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"media.ring.configure","params":{"enabled":true,"width":960,"height":540,"fps":15,"control_core":0}}
+```
+
+Set `control_core` to the *actual* control core to exclude it from the raw-appsink thread, or omit it when not known. The raw thread is niced to 10 on first frame; priority/affinity failures are logged. This affects the existing snapshot/exposure/detector appsink thread too, and nice/affinity changes persist for that thread after disabling. The ring is one global configuration, not per-client subscriptions; changing it requires an explicit disable, which affects every reader. It holds a camera-demand lease until disabled, including if the configuring client disconnects. Disable with:
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"media.ring.configure","params":{"enabled":false}}
+```
+
+Run the example with `PYTHONPATH=clients/python python -m duckframes.example /dev/shm/duckframes.ring`. `Reader.latest()` returns a dict containing immutable `data` bytes, width, height, stride, fourcc, sequence and metadata, or `None` if all slots were unstable/empty. Rows may be consumed with NumPy as `numpy.frombuffer(frame["data"], dtype=numpy.uint8).reshape(frame["height"], frame["stride"])`. Each returned image is a copy. Python uses `libatomic.so.1` and Linux expedited membarrier for the required cross-process ordering, and currently supports x86_64 and aarch64 only; it fails explicitly if those facilities are unavailable.
+
+Reopen readers after ring reconfiguration or mediad restart; their old mappings are intentionally not truncated and will remain stale. No notification or automatic reconnect is implemented. A rate lower than requested can result from the input rate or dropped frames. The Rust reader/writer lives in `duck-frame-ring`.
+
+Host test: `cargo build -p duck-frame-ring --example fake` followed by `PYTHONPATH=clients/python DUCK_FRAME_FAKE="$CARGO_TARGET_DIR/debug/examples/fake" python -m unittest duckframes.test_ring -v`.

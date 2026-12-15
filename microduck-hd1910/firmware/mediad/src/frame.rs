@@ -176,6 +176,25 @@ async fn handle(stream: UnixStream, frames: Frames, rotate: u32) -> Result<()> {
             .await?;
             continue;
         }
+        #[cfg(target_os = "linux")]
+        if request.method == "media.ring.configure" && frames.ring_allowed() {
+            let result = request
+                .params
+                .ok_or_else(|| "params required".to_owned())
+                .and_then(|v| {
+                    serde_json::from_value::<crate::ring::Config>(v).map_err(|e| e.to_string())
+                })
+                .and_then(|c| frames.configure_ring(c).map_err(|e| e.to_string()));
+            let response = match result {
+                Ok(value) => proto::Response::ok(request.id, &value),
+                Err(message) => proto::Response::err(
+                    request.id,
+                    proto::Error::new(proto::code::INVALID_PARAMS, message),
+                ),
+            };
+            write_response(&mut write, response).await?;
+            continue;
+        }
         if request.method != proto::method::MEDIA_FRAME {
             write_response(
                 &mut write,
@@ -229,7 +248,7 @@ async fn handle(stream: UnixStream, frames: Frames, rotate: u32) -> Result<()> {
 
 /// Hand the socket to `GROUP`. Mirrors `tof`'s stream and `padd`'s tap, including that a missing
 /// group is a warning rather than a failure.
-fn give_to_group(socket: &Path, group: &str) -> std::io::Result<()> {
+pub(crate) fn give_to_group(socket: &Path, group: &str) -> std::io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -273,6 +292,24 @@ mod tests {
     use super::*;
     use crate::pipeline::Frame;
     use tokio::io::AsyncReadExt;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn ring_control_requires_opt_in_and_configures_the_shared_ring() {
+        let frames = Frames::default();
+        let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"media.ring.configure\",\"params\":{\"enabled\":true,\"width\":32,\"height\":24,\"fps\":15}}\n";
+        assert!(reply(frames.clone(), request).await.error.is_some());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frames");
+        frames.allow_ring(path.clone(), 64, 48);
+        let response = reply(frames.clone(), request).await;
+        assert_eq!(response.result.unwrap()["format"], "GREY");
+        assert!(path.exists());
+        assert!(reply(frames.clone(), request).await.error.is_some());
+        let disable = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"media.ring.configure\",\"params\":{\"enabled\":false}}\n";
+        assert!(reply(frames, disable).await.error.is_none());
+        assert!(!path.exists());
+    }
 
     #[tokio::test]
     async fn hello_and_unknown_method_keep_the_connection_for_a_frame() {

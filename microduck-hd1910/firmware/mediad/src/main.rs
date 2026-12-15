@@ -168,6 +168,10 @@ struct Args {
     /// Local raw camera snapshot endpoint (not the control datachannel).
     #[arg(long, default_value = duck_ipc_proto::socket::MEDIA)]
     frame_socket: std::path::PathBuf,
+    /// Allow local clients to enable a shared GREY frame ring at this path (off by default).
+    #[cfg(target_os = "linux")]
+    #[arg(long)]
+    frame_ring_path: Option<std::path::PathBuf>,
 }
 
 // Gated with the `main` that calls it: without a pipeline there is nothing to point at a socket and
@@ -444,6 +448,12 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+
+        #[cfg(target_os = "linux")]
+        if let Some(path) = args.frame_ring_path.clone() {
+            let (out_width, out_height) = rotation.output(width, height);
+            frames.allow_ring(path, out_width, out_height);
+        }
 
         // A recorder or perception process asks the local Unix socket for one raw frame. It is
         // deliberately not the datachannel: a snapshot is camera-sized, and control has to stay

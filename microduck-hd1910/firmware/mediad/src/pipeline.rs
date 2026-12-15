@@ -162,7 +162,7 @@ impl Rotation {
     /// Everything that reads a raw frame depends on this being right: [`Frame`] carries the
     /// dimensions the buffer is in, and a consumer handed 1280x720 for a 720x1280 buffer reads
     /// the picture diagonally rather than failing.
-    fn output(self, width: u32, height: u32) -> (u32, u32) {
+    pub fn output(self, width: u32, height: u32) -> (u32, u32) {
         match self {
             Self::Cw90 | Self::Cw270 => (height, width),
             Self::None | Self::Cw180 => (width, height),
@@ -281,6 +281,8 @@ struct Shared {
     /// carries the ordering — so this only ever has to be eventually true, and it is the one thing
     /// the callback does on a frame nobody asked for.
     wanted: std::sync::atomic::AtomicBool,
+    #[cfg(target_os = "linux")]
+    ring: crate::ring::Ring,
 }
 
 #[derive(Default)]
@@ -301,6 +303,21 @@ struct Latest {
 pub const FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl Frames {
+    #[cfg(target_os = "linux")]
+    pub fn allow_ring(&self, path: std::path::PathBuf, width: u32, height: u32) {
+        self.0.ring.allow(path, (width, height));
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn ring_allowed(&self) -> bool {
+        self.0.ring.allowed()
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn configure_ring(
+        &self,
+        config: crate::ring::Config,
+    ) -> anyhow::Result<serde_json::Value> {
+        self.0.ring.configure(config, self.0.capture.get())
+    }
     /// Ask for the next frame and read it in place, without copying it.
     ///
     /// For a reader that wants a number out of a frame rather than the frame — the auto-exposure
@@ -1143,7 +1160,12 @@ fn wire_frames(appsink: &gst_app::AppSink, frames: Frames, width: u32, height: u
                 // must not cost the pipeline a buffer to decline it with. Dropped at the end of
                 // this scope instead, which returns the buffer to the pool.
                 let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                if !frames.take_request() {
+                let requested = frames.take_request();
+                #[cfg(target_os = "linux")]
+                let ring_enabled = frames.0.ring.enabled();
+                #[cfg(not(target_os = "linux"))]
+                let ring_enabled = false;
+                if !requested && !ring_enabled {
                     return Ok(gst::FlowSuccess::Ok);
                 }
                 let Some(buffer) = sample.buffer() else {
@@ -1162,6 +1184,18 @@ fn wire_frames(appsink: &gst_app::AppSink, frames: Frames, width: u32, height: u
                     tracing::debug!("a raw frame would not map");
                     return Ok(gst::FlowSuccess::Ok);
                 };
+                #[cfg(target_os = "linux")]
+                if ring_enabled {
+                    let stride = buffer
+                        .meta::<gstreamer_video::VideoMeta>()
+                        .and_then(|m| m.stride().first().copied())
+                        .and_then(|s| usize::try_from(s).ok())
+                        .unwrap_or(width as usize * 2);
+                    frames.0.ring.feed(map.as_slice(), width, height, stride);
+                }
+                if !requested {
+                    return Ok(gst::FlowSuccess::Ok);
+                }
                 frames.deliver(Frame {
                     width,
                     height,
@@ -2497,6 +2531,60 @@ fn open_control_channel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn videotestsrc_reaches_ring_through_raw_appsink() {
+        gst::init().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frames");
+        let frames = Frames::default();
+        frames.allow_ring(path.clone(), 64, 48);
+        frames
+            .configure_ring(crate::ring::Config {
+                enabled: true,
+                width: Some(32),
+                height: Some(24),
+                fps: Some(15),
+                control_core: None,
+            })
+            .unwrap();
+        let pipeline = gst::Pipeline::new();
+        let source = gst::ElementFactory::make("videotestsrc")
+            .property("is-live", true)
+            .build()
+            .unwrap();
+        let caps = gst::Caps::builder("video/x-raw")
+            .field("format", "UYVY")
+            .field("width", 64i32)
+            .field("height", 48i32)
+            .field("framerate", gst::Fraction::new(30, 1))
+            .build();
+        let filter = gst::ElementFactory::make("capsfilter")
+            .property("caps", &caps)
+            .build()
+            .unwrap();
+        let sink = gst_app::AppSink::builder().sync(false).build();
+        wire_frames(&sink, frames.clone(), 64, 48);
+        pipeline
+            .add_many([&source, &filter, sink.upcast_ref()])
+            .unwrap();
+        gst::Element::link_many([&source, &filter, sink.upcast_ref()]).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let reader = duck_frame_ring::Reader::open(&path).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut sequence = 0;
+        while sequence < 3 && std::time::Instant::now() < deadline {
+            if let Some(frame) = reader.latest() {
+                sequence = frame.sequence;
+                assert_eq!((frame.width, frame.height, frame.data.len()), (32, 24, 768));
+                assert_eq!(frame.capture_ns, 0);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        pipeline.set_state(gst::State::Null).unwrap();
+        assert!(sequence >= 3, "fake source did not deliver frames");
+    }
 
     /// **A reader gets a frame out of the real pipeline.** The rendezvous tests below stand in
     /// for the appsink; this one runs the appsink, on the test pattern, with every branch the

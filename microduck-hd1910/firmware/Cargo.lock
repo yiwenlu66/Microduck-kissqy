@@ -1159,6 +1159,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "duck-frame-ring"
+version = "0.1.0"
+
+[[package]]
 name = "duck-ipc-proto"
 version = "0.15.1"
 dependencies = [
@@ -2699,6 +2703,7 @@ dependencies = [
  "axum",
  "clap",
  "duck-detect",
+ "duck-frame-ring",
  "duck-ipc-proto",
  "eventsource-stream",
  "futures-util",
