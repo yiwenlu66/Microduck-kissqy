@@ -246,9 +246,12 @@ impl LumaSampler {
                 // 1280 -> 960: each four UYVY pixels contribute their first three Y bytes.
                 // Fixed chunks remove per-pixel LUT loads and bounds checks at this common size.
                 for (src, dst) in src.chunks_exact(8).zip(dst.chunks_exact(3)) {
-                    dst[0].store(src[1], Ordering::Relaxed);
-                    dst[1].store(src[3], Ordering::Relaxed);
-                    dst[2].store(src[5], Ordering::Relaxed);
+                    // One unaligned-safe word load, rather than three byte transactions
+                    // against DMA-backed camera memory. The destination remains byte-atomic.
+                    let word = u64::from_le_bytes(src.try_into().unwrap());
+                    dst[0].store((word >> 8) as u8, Ordering::Relaxed);
+                    dst[1].store((word >> 24) as u8, Ordering::Relaxed);
+                    dst[2].store((word >> 40) as u8, Ordering::Relaxed);
                 }
             } else if width == self.columns.len() * 2 {
                 // Exact 2:1: take one Y byte from each UYVY pair, including odd output widths.
@@ -280,7 +283,7 @@ mod tests {
             }
         }
         for (width, height, out_width, out_height) in cases {
-            for padding in [0, 16] {
+            for padding in [0, 1, 16] {
                 let stride = width as usize * 2 + padding;
                 // Distinct chroma/luma and padding values expose wrong byte and row choices.
                 let source: Vec<u8> = (0..stride * height as usize)
