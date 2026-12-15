@@ -11753,7 +11753,7 @@ mod controller_wiring_tests {
     use super::*;
     use duck_control::controller::{Command as CtrlCommand, Controller as CtrlTrait, Gains, Mode as CtrlMode, State as CtrlState};
 
-    struct SharedIo(Arc<std::sync::Mutex<FakeIo>>, Arc<AtomicBool>, Arc<std::sync::Mutex<Vec<[f64; NUM_JOINTS]>>>);
+    struct SharedIo(Arc<std::sync::Mutex<FakeIo>>, Arc<AtomicBool>, Arc<std::sync::Mutex<Vec<(Instant, [f64; NUM_JOINTS])>>>);
 
     impl RobotIo for SharedIo {
         fn read(&mut self) -> duck_control::io::Result<duck_control::Sensors> {
@@ -11761,7 +11761,7 @@ mod controller_wiring_tests {
         }
         fn write(&mut self, targets: &duck_control::io::JointTargets) -> duck_control::io::Result<()> {
             self.0.lock().unwrap().write(targets)?;
-            self.2.lock().unwrap().push(targets.positions);
+            self.2.lock().unwrap().push((Instant::now(), targets.positions));
             Ok(())
         }
         fn set_gain(&mut self, kp: u16) -> duck_control::io::Result<()> {
@@ -11993,13 +11993,17 @@ mod controller_wiring_tests {
         tokio::time::sleep(Duration::from_millis(150)).await;
         let before = io.lock().unwrap().last_written.unwrap().positions[0];
         assert!((before - 0.6).abs() < 1e-6);
+        let anchor = *writes.lock().unwrap().last().unwrap();
         writes.lock().unwrap().clear();
         state.controller_plane.set_mode(controller_host::ModeRequest::BuiltinPolicy).await.unwrap();
         tokio::time::sleep(Duration::from_millis(40)).await;
-        let samples: Vec<f64> = writes.lock().unwrap().iter().map(|p| p[0]).collect();
+        let samples = writes.lock().unwrap().clone();
         assert!(!samples.is_empty());
-        for (a, b) in std::iter::once(before).chain(samples.iter().copied()).zip(samples.iter().copied()) {
-            assert!((a-b).abs() <= 0.002501, "unbounded handback: {a} -> {b}");
+        for ((ta, a), (tb, b)) in std::iter::once(anchor).chain(samples.iter().copied()).zip(samples.iter().copied()) {
+            let dt = duck_control::controller::bounded_dt(tb.duration_since(ta)).as_secs_f64();
+            // Timestamp at the write rather than tick entry: allow 0.1 mrad for
+            // the read-to-write latency difference of this fake-IO tick.
+            assert!((a[0]-b[0]).abs() <= 0.5 * dt + 0.0001, "unbounded handback: {} -> {} in {dt}s", a[0], b[0]);
         }
         state.shutdown.store(true, Ordering::Relaxed);
         handle.await.unwrap();
@@ -12051,7 +12055,8 @@ mod controller_wiring_tests {
             .await
             .unwrap();
 
-        tokio::time::sleep(Duration::from_millis(160)).await;
+        // 0.5 rad at 2.5 rad/s needs 200 ms, independent of the 200 Hz test loop.
+        tokio::time::sleep(Duration::from_millis(260)).await;
         let measured_before = io.lock().unwrap().last_written.unwrap().positions[0];
         assert!((measured_before - 0.5).abs() < 1e-6);
         assert_eq!(io.lock().unwrap().last_joint_gains.unwrap()[0].kp, 15);
