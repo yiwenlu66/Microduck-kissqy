@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """External yaw: SIGKILL a child near the peak, then handback and held fall."""
 import json
-import math
 import os
 from pathlib import Path
 import signal
@@ -9,7 +8,7 @@ import subprocess
 import sys
 import time
 
-from common import (AMP, HEAD, HEAD_MASK, OFFSET, Run, Client, gains, kp_summary,
+from common import (ALL_MASK, AMP, HEAD, HEAD_MASK, OFFSET, Run, Client, gains, kp_summary,
                     mixed, require, run, stock, transmitted)
 from motion import Publisher, head_hold, head_pose, head_sine
 
@@ -110,8 +109,14 @@ def body(r):
         check(fallen)
         def restored(s):
             check(s)
-            return s.fallen and s.mode_name == 'hold' and s.owned_mask == 0 and gains(s, stock())
-        held = r.wait(restored, 'fall Hold/P5/no leases', timeout=1)
+            return s.fallen and s.mode_name == 'hold' and s.owned_mask == ALL_MASK and gains(s, stock())
+        held = r.wait(restored, 'daemon fall Hold/P5', timeout=1)
+        # owned_mask is static all-joint command authority in Hold, not an
+        # external lease bitmap there. The former token must be invalidated.
+        lease = pub.lease.release()
+        require(not lease['accepted'] and lease['released_mask'] == 0,
+                f'fall failed to invalidate the external lease: {lease}')
+        r.note('fall revoked external lease', **lease)
         r.note('fall Hold confirmed', before_tick=before.tick, fallen_tick=fallen.tick, restored_tick=held.tick,
                gravity=held.gravity, yaw_rad=held.positions_rad[HEAD], owned_mask=held.owned_mask, **kp_summary(held))
         print('UPRIGHT NOW: support the trunk, yaw must stay at the offset after uprighting.', flush=True)
@@ -119,7 +124,7 @@ def body(r):
             r.tilt(0)
         def persist(s):
             check(s)
-            require(s.mode_name == 'hold' and s.owned_mask == 0 and gains(s, stock()), 'old external authority returned')
+            require(s.mode_name == 'hold' and s.owned_mask == ALL_MASK and gains(s, stock()), 'old external authority returned')
         up = r.wait(lambda s: (persist(s), not s.fallen)[1], 'upright', timeout=6)
         r.observe(max(1, 10-(time.monotonic()-start)), persist)
         last = r.sample()

@@ -12,7 +12,9 @@ def body(r):
     r.prompt('Let the weight settle at P5 while spotting the trunk; confirm quiet, stable, unobstructed stance',
              timeout=20, pump=lambda s: require(s.torque_on and s.ready and not s.fallen, 'not stable at P5'))
     r.policy_held()
-    pose = r.sample().positions_rad
+    initial = r.sample()
+    require(gains(initial, stock()), 'legs not settled at confirmed stock P5/D0/1000')
+    pose = initial.positions_rad
     pub = Publisher(r, LEG_MASK)
     max_error = 0.
     def pump(s, p):

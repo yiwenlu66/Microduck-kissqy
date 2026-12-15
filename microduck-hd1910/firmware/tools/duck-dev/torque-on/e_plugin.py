@@ -1,6 +1,6 @@
 import os
 from pathlib import Path
-from common import accepted, gains, kp_summary, require, run, sha, stock
+from common import ALL_MASK, accepted, gains, kp_summary, require, run, sha, stock, transmitted
 
 
 def extra(p):
@@ -19,11 +19,20 @@ def body(r):
     r.init('Hold upright in air, limbs clear. Expect HOME then all 15 joints to stiffen at P10 without a pose change')
     reply = accepted(r.client.set_mode('plugin', plugin_path=str(path), max_rate_rad_s=.5))
     require(reply['mode'] == 'plugin', f'wrong plugin mode: {reply}')
-    s = r.wait(lambda s: s.mode_name == 'plugin' and s.torque_on and not s.owned_mask and gains(s, stock(10)), 'plugin P10')
-    r.note('P10 plugin hold', tick=s.tick, mode=s.mode_name, owned_mask=s.owned_mask, **kp_summary(s))
+    s = r.wait(lambda s: s.mode_name == 'plugin' and s.torque_on and s.owned_mask == ALL_MASK
+               and transmitted(s) and gains(s, stock(10)), 'plugin P10')
+    hold = s.transmitted_targets_rad
+    max_error = 0.
     def check(s):
-        require(s.mode_name == 'plugin' and not s.fallen and s.torque_on and gains(s, stock(10)), 'plugin did not hold P10')
+        nonlocal max_error
+        max_error = max(max_error, max(abs(a-b) for a, b in zip(s.positions_rad, hold)))
+        require(max_error <= .02 and s.transmitted_targets_rad == hold,
+                f'plugin pose not held at tick {s.tick}: error {max_error:.5f} rad')
+        require(s.mode_name == 'plugin' and not s.fallen and s.torque_on and
+                s.owned_mask == ALL_MASK and gains(s, stock(10)), 'plugin did not hold P10')
     r.observe(.5, check)
+    r.note('P10 plugin hold', tick=s.tick, mode=s.mode_name, owned_mask=s.owned_mask,
+           max_pose_error_rad=max_error, **kp_summary(s))
     print('Expect softening P10→P5; keep holding the trunk.', flush=True)
     r.handback()
     after = r.wait(lambda s: s.mode_name == 'builtin-policy' and gains(s, stock()), 'plugin handback P5')

@@ -9,8 +9,11 @@ def body(r):
     s = r.init('Hold upright in air; after HOME expect 10 s of ±2° yaw only, at 100 Hz motor loop')
     r.restore_50 = True
     r.note('request 100 Hz', **accepted(r.client.set_loop_rate(100)))
-    r.wait(lambda s: r.client.health()['control_loop']['achieved_hz'] is not None and
-           abs(r.client.health()['control_loop']['achieved_hz']-100) <= 5, '100 Hz rate settles', timeout=4)
+    def settled(s):
+        require(s.torque_on and s.ready and not s.fallen, 'lost Ready while switching rate')
+        rate = r.client.health()['control_loop']['achieved_hz']
+        return rate is not None and abs(rate - 100) <= 5
+    r.wait(settled, '100 Hz rate settles', timeout=4)
     baseline = r.health(100)
     pub = Publisher(r, HEAD_MASK)
     rate, next_poll = [], 0.

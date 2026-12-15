@@ -19,10 +19,11 @@ from datetime import datetime, timezone
 
 from duckctrl import Client, JOINT_NAMES, SHM_ABI_VERSION, STATE_REGION_SIZE, CMD_REGION_SIZE
 from duckctrl.recorder import read_records
-from duckctrl.shm import COMMAND_TRANSMITTED, STATE_FLAG_SENSORS_FRESH
+from duckctrl.shm import COMMAND_TRANSMITTED
 
 HERE = Path(__file__).resolve().parent
 ROBOT_SOCKET = Path('/run/robotd.sock')
+ALL_MASK = 0x7fff
 HEAD = 7
 HEAD_MASK = 1 << HEAD
 LEGS = (0, 1, 2, 3, 4, 10, 11, 12, 13, 14)
@@ -358,18 +359,27 @@ class Run:
     def abort(self):
         print('ABORT: keep supporting trunk. If not immediately free, CUT SERVO POWER. '
               'Then robotctl robot relax --yes when reachable.', file=sys.stderr, flush=True)
+        def report(name, **values):
+            try:
+                self.note(name, **values)
+            except OSError as e:
+                print(f'{name}: {values} (cannot save JSON: {e})', file=sys.stderr, flush=True)
+
         actions = [('limp', lambda c: c.set_mode('limp')), ('relax', lambda c: c.relax())]
         if self.restore_50:
             actions.append(('restore 50 Hz', lambda c: c.set_loop_rate(50)))
         for name, action in actions:
             try:
                 with Client(str(self.args.socket), timeout=.8) as c:
-                    self.note(f'abort {name}', **action(c))
+                    report(f'abort {name}', **action(c))
             except Exception as e:
-                self.note(f'abort {name} unconfirmed', error=str(e))
+                report(f'abort {name} unconfirmed', error=str(e))
         if self.child and self.child.poll() is None:
-            self.child.kill()
-            self.child.wait(timeout=2)
+            try:
+                self.child.kill()
+                self.child.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                report('abort child completion unconfirmed', error=str(e))
         if self.recording:
             try:
                 # Do not reuse a connection that may have an unread timed-out reply.
@@ -378,12 +388,12 @@ class Run:
                 self.client = Client(str(self.args.socket), timeout=1)
                 self.stop_record()
             except Exception as e:
-                self.note('abort recorder incomplete', error=str(e), path=str(self.record_path))
+                report('abort recorder incomplete', error=str(e), path=str(self.record_path))
         if self.target == 'wire' and self.step == 'b_head':
             try:
                 self.tilt(0)
             except Exception as e:
-                self.note('emulator not reset', error=str(e))
+                report('emulator not reset', error=str(e))
 
 
 def run(step, body, *, records=None, parse_extra=None):

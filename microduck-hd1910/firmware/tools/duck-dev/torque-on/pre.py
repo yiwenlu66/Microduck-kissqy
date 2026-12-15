@@ -7,6 +7,8 @@ def body(r):
     print('No torque will be enabled. Keep gamepads powered off and close Studio/other control clients.', flush=True)
     saved = 'emulator'
     if r.target == 'hardware':
+        require(not r.manifest['release'].startswith('338c2b3910f0'),
+                '338c2b3 predates REVIEW2 follow-up and confirmed stock gain telemetry')
         saved = unit_state('padd.service')
         require(saved in ('active', 'inactive'), f'padd has unexpected state: {saved}')
     r.session = dict(instance=r.instance, padd=saved, status='preparing', passed=[])
