@@ -85,7 +85,7 @@ class Lease:
 
 
 class Client:
-    """Pure-Python client for robotd's controller plane and shared-memory state."""
+    """Python client for robotd's controller plane and shared-memory state."""
 
     def __init__(self, socket_path: str = "/run/robotd.sock", timeout: float = 5.0) -> None:
         self.socket_path = socket_path

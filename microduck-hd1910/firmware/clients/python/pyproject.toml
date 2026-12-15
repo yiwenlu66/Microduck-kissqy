@@ -5,9 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "duckctrl"
 version = "0.1.0"
-description = "Pure-Python shared-memory + Unix-socket controller client for robotd"
+description = "Python shared-memory + Unix-socket controller client for robotd"
 requires-python = ">=3.10"
 dependencies = []
 
 [tool.setuptools.packages.find]
 include = ["duckctrl*"]
+
+[tool.setuptools.package-data]
+duckctrl = ["native/*.so", "native/*.c", "native/*.sh"]
