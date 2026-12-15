@@ -173,6 +173,23 @@ def run_fake_suite(robotd_bin: Path) -> None:
                 time.sleep(0.05)
             assert snap and snap.ready
 
+            # A FIFO without a reader must be rejected without blocking the motor loop.
+            fifo = tmpdir / "recorder.fifo"
+            os.mkfifo(fifo)
+            tick_before = snap.tick
+            fifo_result = c1.recorder_start(str(fifo))
+            assert not fifo_result["accepted"], fifo_result
+            time.sleep(0.15)
+            snap = c1.read_state()
+            assert snap.tick >= tick_before + 3, (tick_before, snap.tick, fifo_result)
+            protected = tmpdir / "protected.bin"
+            protected.write_bytes(b"do not truncate")
+            link = tmpdir / "recorder-link"
+            link.symlink_to(protected)
+            assert not c1.recorder_start(str(link))["accepted"]
+            assert protected.read_bytes() == b"do not truncate"
+            assert not c1.recorder_start("/dev/null")["accepted"]
+
             # A second lease's short age must not invalidate the first lease.
             with c1.claim(mask=1, ttl_ticks=100, max_age_ticks=30) as a, \
                  c2.claim(mask=2, ttl_ticks=30, max_age_ticks=1):
@@ -292,6 +309,15 @@ def run_fake_suite(robotd_bin: Path) -> None:
             h100 = c1.health()
             assert abs(h100["control_loop"]["target_hz"] - 100.0) < 1.0, h100
             time.sleep(0.25)
+            # Relax must be serviced while the writer owns an active file.
+            assert c1.relax()["accepted"]
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                s_shm = c1.read_state()
+                if s_shm and not s_shm.torque_on:
+                    break
+                time.sleep(0.02)
+            assert s_shm and not s_shm.torque_on
             r_stop = c1.recorder_stop()
             assert r_stop["accepted"] and not r_stop["active"] and r_stop["written"] >= 15, r_stop
             raw = rec_path.read_bytes()

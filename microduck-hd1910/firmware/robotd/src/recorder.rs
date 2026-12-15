@@ -5,14 +5,16 @@
 //! explicitly. A dedicated writer thread emits a versioned little-endian binary
 //! stream.
 
-use std::fs::File;
+use duck_ipc_proto as proto;
+use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
 use std::mem::size_of;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::thread::JoinHandle;
+use tokio::sync::oneshot;
 
 use duck_control::controller::Gains;
 use duck_control::io::Sensors;
@@ -111,72 +113,158 @@ fn as_bytes<T: Copy>(value: &T) -> &[u8] {
     unsafe { std::slice::from_raw_parts((value as *const T).cast::<u8>(), size_of::<T>()) }
 }
 
+type Reply = oneshot::Sender<proto::ControllerRecorderResult>;
+
 pub struct Recorder {
     path: PathBuf,
     tx: Option<SyncSender<Record>>,
+    stop_tx: mpsc::Sender<Reply>,
     written: Arc<AtomicU64>,
     overruns: Arc<AtomicU64>,
-    worker: Option<JoinHandle<()>>,
+    finished: Arc<AtomicBool>,
+}
+
+fn result(
+    path: &Path,
+    accepted: bool,
+    active: bool,
+    written: u64,
+    overruns: u64,
+    reason: Option<String>,
+) -> proto::ControllerRecorderResult {
+    proto::ControllerRecorderResult {
+        accepted,
+        active,
+        path: Some(path.to_string_lossy().into_owned()),
+        written,
+        overruns,
+        reason,
+    }
+}
+
+// Both the pre-check and the descriptor check are needed: O_NOFOLLOW prevents a
+// symlink swap, O_NONBLOCK prevents FIFO open from wedging this worker, and the
+// descriptor check precedes truncation even if the destination changed.
+fn open_regular(path: &Path) -> io::Result<BufWriter<std::fs::File>> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "recorder destination is not a regular file",
+            ));
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "recorder destination is not a regular file",
+        ));
+    }
+    file.set_len(0)?;
+    let mut writer = BufWriter::new(file);
+    let header = FileHeader {
+        magic: RECORDER_MAGIC,
+        version: RECORDER_VERSION,
+        record_size: size_of::<Record>() as u32,
+        joint_count: NUM_JOINTS as u32,
+        reserved: [0; 3],
+    };
+    writer.write_all(as_bytes(&header))?;
+    writer.flush()?;
+    Ok(writer)
 }
 
 impl Recorder {
-    pub fn start(path: PathBuf, capacity: usize) -> io::Result<Self> {
-        let capacity = capacity.clamp(16, 65_536);
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut writer = BufWriter::new(File::create(&path)?);
-        let header = FileHeader {
-            magic: RECORDER_MAGIC,
-            version: RECORDER_VERSION,
-            record_size: size_of::<Record>() as u32,
-            joint_count: NUM_JOINTS as u32,
-            reserved: [0; 3],
-        };
-        writer.write_all(as_bytes(&header))?;
-        writer.flush()?;
-
-        let (tx, rx) = mpsc::sync_channel::<Record>(capacity);
+    /// Starts the writer without doing any filesystem work on the caller's thread.
+    pub fn start(path: PathBuf, capacity: usize, reply: Reply) -> io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel::<Record>(capacity.clamp(16, 65_536));
+        let (stop_tx, stop_rx) = mpsc::channel::<Reply>();
         let written = Arc::new(AtomicU64::new(0));
         let overruns = Arc::new(AtomicU64::new(0));
+        let finished = Arc::new(AtomicBool::new(false));
         let written_bg = Arc::clone(&written);
+        let overruns_bg = Arc::clone(&overruns);
+        let finished_bg = Arc::clone(&finished);
         let path_bg = path.clone();
-
-        let worker = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("robotd-recorder".into())
             .spawn(move || {
-                while let Ok(rec) = rx.recv() {
-                    if let Err(e) = writer.write_all(as_bytes(&rec)) {
-                        tracing::warn!(path = %path_bg.display(), error = %e, "recorder write failed");
-                        break;
+                let mut writer = match open_regular(&path_bg) {
+                    Ok(writer) => writer,
+                    Err(e) => {
+                        finished_bg.store(true, Ordering::Release);
+                        let reason = format!("failed to start recorder: {e}");
+                        let _ =
+                            reply.send(result(&path_bg, false, false, 0, 0, Some(reason.clone())));
+                        // A concurrent stop may already be queued while open was in progress.
+                        if let Ok(stop_reply) = stop_rx.recv() {
+                            let _ =
+                                stop_reply.send(result(&path_bg, false, false, 0, 0, Some(reason)));
+                        }
+                        return;
                     }
-                    written_bg.fetch_add(1, Ordering::Relaxed);
+                };
+                let _ = reply.send(result(&path_bg, true, true, 0, 0, None));
+                let mut error = None;
+                while let Ok(rec) = rx.recv() {
+                    if error.is_some() {
+                        continue;
+                    }
+                    if let Err(e) = writer.write_all(as_bytes(&rec)) {
+                        let message = format!("recorder write failed: {e}");
+                        tracing::warn!(path = %path_bg.display(), %message);
+                        error = Some(message);
+                    } else {
+                        written_bg.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
-                let _ = writer.flush();
+                if let Err(e) = writer.flush() {
+                    error = Some(format!("recorder flush failed: {e}"));
+                }
+                drop(writer);
+                finished_bg.store(true, Ordering::Release);
+                if let Ok(reply) = stop_rx.try_recv() {
+                    let _ = reply.send(result(
+                        &path_bg,
+                        error.is_none(),
+                        false,
+                        written_bg.load(Ordering::Relaxed),
+                        overruns_bg.load(Ordering::Relaxed),
+                        error,
+                    ));
+                } else if let Some(error) = error {
+                    tracing::warn!(path = %path_bg.display(), %error);
+                }
             })?;
-
         Ok(Self {
             path,
             tx: Some(tx),
+            stop_tx,
             written,
             overruns,
-            worker: Some(worker),
+            finished,
         })
     }
 
-    /// Non-blocking enqueue from the control thread.
     pub fn record(&self, rec: Record) {
         if let Some(tx) = &self.tx {
-            match tx.try_send(rec) {
-                Ok(()) => {}
-                Err(TrySendError::Full(_)) => {
-                    self.overruns.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(TrySendError::Disconnected(_)) => {
-                    self.overruns.fetch_add(1, Ordering::Relaxed);
-                }
+            if matches!(
+                tx.try_send(rec),
+                Err(TrySendError::Full(_) | TrySendError::Disconnected(_))
+            ) {
+                self.overruns.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -184,34 +272,32 @@ impl Recorder {
     pub fn path(&self) -> &Path {
         &self.path
     }
-
     pub fn written(&self) -> u64 {
         self.written.load(Ordering::Relaxed)
     }
-
     pub fn overruns(&self) -> u64 {
         self.overruns.load(Ordering::Relaxed)
     }
-
-    pub fn stop(mut self) -> (PathBuf, u64, u64) {
-        drop(self.tx.take());
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-        (
-            self.path.clone(),
-            self.written.load(Ordering::Relaxed),
-            self.overruns.load(Ordering::Relaxed),
-        )
+    pub fn finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
     }
-}
+    pub fn stopping(&self) -> bool {
+        self.tx.is_none()
+    }
 
-impl Drop for Recorder {
-    fn drop(&mut self) {
-        drop(self.tx.take());
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+    /// Request completion; the worker flushes, closes and replies, never this thread.
+    pub fn stop(&mut self, reply: Reply) {
+        if let Err(err) = self.stop_tx.send(reply) {
+            let _ = err.0.send(result(
+                &self.path,
+                false,
+                false,
+                self.written(),
+                self.overruns(),
+                Some("recorder writer stopped unexpectedly".into()),
+            ));
         }
+        drop(self.tx.take());
     }
 }
 
@@ -223,7 +309,9 @@ mod tests {
     fn recorder_emits_versioned_header_and_fixed_records() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("flight.bin");
-        let rec = Recorder::start(path.clone(), 64).unwrap();
+        let (start_tx, start_rx) = oneshot::channel();
+        let mut rec = Recorder::start(path.clone(), 64, start_tx).unwrap();
+        assert!(start_rx.blocking_recv().unwrap().accepted);
         for tick in 1..=5u64 {
             rec.record(Record::build(
                 tick,
@@ -238,11 +326,17 @@ mod tests {
                 None,
             ));
         }
-        let (_, written, overruns) = rec.stop();
-        assert_eq!(written, 5);
-        assert_eq!(overruns, 0);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        rec.stop(stop_tx);
+        let stopped = stop_rx.blocking_recv().unwrap();
+        assert!(stopped.accepted);
+        assert_eq!(stopped.written, 5);
+        assert_eq!(stopped.overruns, 0);
         let bytes = std::fs::read(&path).unwrap();
-        assert_eq!(bytes.len(), size_of::<FileHeader>() + 5 * size_of::<Record>());
+        assert_eq!(
+            bytes.len(),
+            size_of::<FileHeader>() + 5 * size_of::<Record>()
+        );
         assert_eq!(&bytes[..8], &RECORDER_MAGIC);
     }
 }

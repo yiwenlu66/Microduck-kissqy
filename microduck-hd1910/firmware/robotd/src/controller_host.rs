@@ -32,6 +32,7 @@ use crate::shm::{
 
 pub const ALL_JOINTS_MASK: u32 = (1u32 << NUM_JOINTS) - 1;
 const CONTROL_PLANE_CAPACITY: usize = 64;
+const MAX_REQUESTS_PER_TICK: usize = 8;
 const DEFAULT_MAX_AGE_TICKS: u64 = 5;
 const DEFAULT_LOCKSTEP_DEADLINE_US: u64 = 4_000;
 
@@ -305,7 +306,10 @@ impl ControlPlane {
         }
     }
 
-    pub async fn renew(&self, params: proto::ControllerRenewParams) -> proto::ControllerRenewResult {
+    pub async fn renew(
+        &self,
+        params: proto::ControllerRenewParams,
+    ) -> proto::ControllerRenewResult {
         let (reply_tx, reply_rx) = oneshot::channel();
         if let Err(e) = self.tx.try_send(ControlRequest::Renew {
             params,
@@ -404,13 +408,17 @@ impl ControlPlane {
         }
         match tokio::time::timeout(Duration::from_millis(500), reply_rx).await {
             Ok(Ok(res)) => res,
-            _ => proto::ControllerRecorderResult {
+            outcome => proto::ControllerRecorderResult {
                 accepted: false,
                 active: false,
                 path: None,
                 written: 0,
                 overruns: 0,
-                reason: Some("control thread timed out handling recorderStart".into()),
+                reason: Some(if outcome.is_err() {
+                    "recorder start timed out; operation may still complete"
+                } else {
+                    "recorder start failed: writer stopped"
+                }.into()),
             },
         }
     }
@@ -432,13 +440,17 @@ impl ControlPlane {
         }
         match tokio::time::timeout(Duration::from_millis(500), reply_rx).await {
             Ok(Ok(res)) => res,
-            _ => proto::ControllerRecorderResult {
+            outcome => proto::ControllerRecorderResult {
                 accepted: false,
                 active: false,
                 path: None,
                 written: 0,
                 overruns: 0,
-                reason: Some("control thread timed out handling recorderStop".into()),
+                reason: Some(if outcome.is_err() {
+                    "recorder stop timed out; operation may still complete"
+                } else {
+                    "recorder stop failed: writer stopped"
+                }.into()),
             },
         }
     }
@@ -458,7 +470,11 @@ mod timestamp_tests {
     fn timestamp_age_and_future_skew_boundaries() {
         let now = 1_000_000_000;
         assert!(client_timestamp_is_fresh(now - 40_000_000, now, 40_000_000));
-        assert!(!client_timestamp_is_fresh(now - 40_000_001, now, 40_000_000));
+        assert!(!client_timestamp_is_fresh(
+            now - 40_000_001,
+            now,
+            40_000_000
+        ));
         assert!(client_timestamp_is_fresh(now + 1_000_000, now, 40_000_000));
         assert!(!client_timestamp_is_fresh(now + 1_000_001, now, 40_000_000));
         assert!(!client_timestamp_is_fresh(0, now, 40_000_000));
@@ -559,10 +575,12 @@ impl ExternalBus {
         };
 
         let sync_mode = match params.sync_mode.as_deref() {
-            Some(_) => match SyncMode::parse(params.sync_mode.as_deref(), params.lockstep_deadline_us) {
-                Ok(m) => m,
-                Err(e) => return fail(e),
-            },
+            Some(_) => {
+                match SyncMode::parse(params.sync_mode.as_deref(), params.lockstep_deadline_us) {
+                    Ok(m) => m,
+                    Err(e) => return fail(e),
+                }
+            }
             None => self.default_sync_mode,
         };
         let max_age_ticks = params.max_age_ticks.unwrap_or(DEFAULT_MAX_AGE_TICKS);
@@ -590,13 +608,14 @@ impl ExternalBus {
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
         let expires_tick = tick.saturating_add(params.ttl_ticks);
 
-        let (shm, client_fd) = match CmdShm::create(instance_id, lease_generation, token, params.mask) {
-            Ok(pair) => pair,
-            Err(e) => {
-                let _ = self.book.release(token);
-                return fail(format!("failed to allocate command memfd: {e}"));
-            }
-        };
+        let (shm, client_fd) =
+            match CmdShm::create(instance_id, lease_generation, token, params.mask) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let _ = self.book.release(token);
+                    return fail(format!("failed to allocate command memfd: {e}"));
+                }
+            };
 
         self.leases.push(ActiveLease {
             token,
@@ -625,7 +644,11 @@ impl ExternalBus {
         }
     }
 
-    fn renew(&mut self, tick: u64, params: &proto::ControllerRenewParams) -> proto::ControllerRenewResult {
+    fn renew(
+        &mut self,
+        tick: u64,
+        params: &proto::ControllerRenewParams,
+    ) -> proto::ControllerRenewResult {
         let token = match decode_token(&params.token) {
             Ok(t) => t,
             Err(e) => {
@@ -713,8 +736,11 @@ impl ExternalBus {
             let mut lockstep_matched = false;
             if let Ok(Some(payload)) = lease.shm.try_read() {
                 let now_ns = proto::clock::monotonic_ns();
-                let max_age_ns = lease.max_age_ns.unwrap_or_else(|| self.state_shm.period_ns().saturating_mul(2));
-                let timestamp_ok = client_timestamp_is_fresh(payload.t_client_ns, now_ns, max_age_ns);
+                let max_age_ns = lease
+                    .max_age_ns
+                    .unwrap_or_else(|| self.state_shm.period_ns().saturating_mul(2));
+                let timestamp_ok =
+                    client_timestamp_is_fresh(payload.t_client_ns, now_ns, max_age_ns);
                 let header_ok = payload.token == lease.token
                     && payload.lease_generation == lease.lease_generation
                     && payload.mask != 0
@@ -740,7 +766,10 @@ impl ExternalBus {
                             lockstep_matched = true;
                         }
                     }
-                } else if header_ok && timestamp_ok && is_lockstep && payload.target_tick == tick
+                } else if header_ok
+                    && timestamp_ok
+                    && is_lockstep
+                    && payload.target_tick == tick
                     && lease.last_accepted_seq == Some(payload.command_seq)
                     && lease.last_command_seq == Some(payload.command_seq)
                 {
@@ -765,7 +794,9 @@ impl ExternalBus {
         let _ = self.poll_shm(state.tick);
         let leases = &self.leases;
         let (expired_mask, _stale_mask, slots) = self.book.sample_by_age(state.tick, |token| {
-            leases.iter().find(|lease| lease.token == token)
+            leases
+                .iter()
+                .find(|lease| lease.token == token)
                 .map(|lease| lease.max_age_ticks)
                 .expect("every lease book entry has an external lease")
         });
@@ -1177,7 +1208,10 @@ impl ControllerHost {
         plane: &ControlPlane,
     ) -> DrainOutcome {
         let mut outcome = DrainOutcome::default();
-        while let Some(req) = self.rx.as_mut().and_then(|rx| rx.try_recv().ok()) {
+        for _ in 0..MAX_REQUESTS_PER_TICK {
+            let Some(req) = self.rx.as_mut().and_then(|rx| rx.try_recv().ok()) else {
+                break;
+            };
             match req {
                 ControlRequest::SetMode { request, reply } => {
                     let result = self.handle_set_mode(
@@ -1233,12 +1267,10 @@ impl ControllerHost {
                     let _ = reply.send(res);
                 }
                 ControlRequest::RecorderStart { params, reply } => {
-                    let res = self.handle_recorder_start(params);
-                    let _ = reply.send(res);
+                    self.handle_recorder_start(params, reply);
                 }
                 ControlRequest::RecorderStop { reply } => {
-                    let res = self.handle_recorder_stop();
-                    let _ = reply.send(res);
+                    self.handle_recorder_stop(reply);
                 }
             }
         }
@@ -1316,64 +1348,53 @@ impl ControllerHost {
     fn handle_recorder_start(
         &mut self,
         params: proto::ControllerRecorderStartParams,
-    ) -> proto::ControllerRecorderResult {
+        reply: oneshot::Sender<proto::ControllerRecorderResult>,
+    ) {
+        if self.recorder.as_ref().is_some_and(Recorder::finished) {
+            self.recorder = None;
+        }
         if let Some(existing) = &self.recorder {
-            return proto::ControllerRecorderResult {
+            let _ = reply.send(proto::ControllerRecorderResult {
                 accepted: false,
-                active: true,
+                active: !existing.stopping(),
                 path: Some(existing.path().to_string_lossy().into_owned()),
                 written: existing.written(),
                 overruns: existing.overruns(),
-                reason: Some("recorder is already running; stop it first".into()),
-            };
+                reason: Some("recorder is running or stopping; wait for it to close".into()),
+            });
+            return;
         }
         let path = PathBuf::from(&params.path);
         let cap = params.capacity.unwrap_or(DEFAULT_RECORDER_CAPACITY);
-        match Recorder::start(path, cap) {
-            Ok(rec) => {
-                let p = rec.path().to_string_lossy().into_owned();
-                self.recorder = Some(rec);
-                proto::ControllerRecorderResult {
-                    accepted: true,
-                    active: true,
-                    path: Some(p),
-                    written: 0,
-                    overruns: 0,
-                    reason: None,
-                }
-            }
-            Err(e) => proto::ControllerRecorderResult {
-                accepted: false,
-                active: false,
-                path: Some(params.path),
-                written: 0,
-                overruns: 0,
-                reason: Some(format!("failed to start recorder: {e}")),
-            },
+        match Recorder::start(path, cap, reply) {
+            Ok(rec) => self.recorder = Some(rec),
+            Err(e) => tracing::error!(error = %e, "failed to spawn recorder writer"),
         }
     }
 
-    fn handle_recorder_stop(&mut self) -> proto::ControllerRecorderResult {
-        match self.recorder.take() {
-            Some(rec) => {
-                let (path, written, overruns) = rec.stop();
-                proto::ControllerRecorderResult {
-                    accepted: true,
+    fn handle_recorder_stop(&mut self, reply: oneshot::Sender<proto::ControllerRecorderResult>) {
+        if let Some(rec) = self.recorder.as_mut() {
+            if rec.stopping() {
+                let _ = reply.send(proto::ControllerRecorderResult {
+                    accepted: false,
                     active: false,
-                    path: Some(path.to_string_lossy().into_owned()),
-                    written,
-                    overruns,
-                    reason: None,
-                }
+                    path: Some(rec.path().to_string_lossy().into_owned()),
+                    written: rec.written(),
+                    overruns: rec.overruns(),
+                    reason: Some("recorder is still stopping".into()),
+                });
+            } else {
+                rec.stop(reply);
             }
-            None => proto::ControllerRecorderResult {
+        } else {
+            let _ = reply.send(proto::ControllerRecorderResult {
                 accepted: true,
                 active: false,
                 path: None,
                 written: 0,
                 overruns: 0,
                 reason: None,
-            },
+            });
         }
     }
 
