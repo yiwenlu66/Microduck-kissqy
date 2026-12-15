@@ -19,6 +19,7 @@ pub mod gyro_fusion;
 pub mod hardware;
 pub mod imu;
 pub mod io;
+pub mod lease;
 pub mod lsm6dsv16x;
 pub mod model;
 pub mod obs;
