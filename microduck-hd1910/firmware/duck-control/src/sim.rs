@@ -336,6 +336,10 @@ impl RobotIo for RemoteIo {
         self.last_joint_gains
     }
 
+    fn initial_confirmed_torque(&self) -> Option<bool> {
+        Some(false)
+    }
+
     fn set_torque(&mut self, on: bool) -> Result<()> {
         let ack: Ack = self.call(&Request::Torque { on })?;
         acked(ack, if on { "torque on" } else { "torque off" })?;

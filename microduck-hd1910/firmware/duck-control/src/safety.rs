@@ -184,9 +184,10 @@ pub struct Safety<T: RobotIo> {
 
 impl<T: RobotIo> Safety<T> {
     pub fn new(io: T, config: SafetyConfig) -> Self {
+        let confirmed_torque = io.initial_confirmed_torque();
         Self {
             io,
-            confirmed_torque: None,
+            confirmed_torque,
             config,
             falling_for: Duration::ZERO,
             fallen: false,

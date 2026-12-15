@@ -194,6 +194,13 @@ pub trait RobotIo {
         None
     }
 
+    /// Initial known torque state before any `set_torque` call on backends without
+    /// hardware readback (`FakeIo` and `--sim` start known limp; real buses return `None`
+    /// unless confirmed by readback).
+    fn initial_confirmed_torque(&self) -> Option<bool> {
+        None
+    }
+
     /// Torque on or off, every joint.
     ///
     /// On the trait — rather than only on the bus — because bringing the robot up is now something
@@ -446,6 +453,10 @@ impl RobotIo for FakeIo {
         } else {
             None
         }
+    }
+
+    fn initial_confirmed_torque(&self) -> Option<bool> {
+        Some(self.torque.unwrap_or(false))
     }
 
     fn set_torque(&mut self, on: bool) -> Result<()> {

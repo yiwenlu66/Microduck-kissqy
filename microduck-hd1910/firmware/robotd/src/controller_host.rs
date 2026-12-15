@@ -1264,6 +1264,13 @@ impl ControllerHost {
         plane.state_shm().publish(&payload);
     }
 
+    /// Whether the current tick will pause for lockstep command delivery before apply.
+    pub fn is_lockstep_waiting(&self) -> bool {
+        self.custom_active
+            && self.manager.mode() == Mode::External
+            && self.external_bus.lock().unwrap().has_lockstep_leases()
+    }
+
     /// Wait up to the bounded lockstep deadline for active lockstep leases to deliver
     /// commands for `tick`. Never delays the motor safety loop beyond `min(deadline, period/2)`.
     pub fn wait_lockstep_if_needed(&mut self, tick: u64, tick_start: Instant, period: Duration) {

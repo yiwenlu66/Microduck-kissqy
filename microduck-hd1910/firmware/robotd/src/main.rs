@@ -3864,17 +3864,19 @@ async fn control_loop<T: RobotIo>(
             torque_unknown: safety.confirmed_torque().is_none(),
             ..loop_gates
         };
-        let prior_outcome = command_outcome;
-        controller_host.publish_state_shm(
-            &state.controller_plane,
-            &safety,
-            sensors.as_ref(),
-            fresh.is_some(),
-            sensors_read_ns,
-            prior_outcome,
-            shm_gates,
-        );
-        controller_host.wait_lockstep_if_needed(loop_gates.tick, tick_start, period);
+        if controller_host.is_lockstep_waiting() {
+            let prior_outcome = command_outcome;
+            controller_host.publish_state_shm(
+                &state.controller_plane,
+                &safety,
+                sensors.as_ref(),
+                fresh.is_some(),
+                sensors_read_ns,
+                prior_outcome,
+                shm_gates,
+            );
+            controller_host.wait_lockstep_if_needed(loop_gates.tick, tick_start, period);
+        }
 
         let driving = !custom_mode
             && snapshot.enabled
@@ -11952,6 +11954,9 @@ mod controller_wiring_tests {
         fn confirmed_joint_gains(&self) -> Option<[Gains; NUM_JOINTS]> {
             self.0.lock().unwrap().confirmed_joint_gains()
         }
+        fn initial_confirmed_torque(&self) -> Option<bool> {
+            self.0.lock().unwrap().initial_confirmed_torque()
+        }
         fn set_torque(&mut self, on: bool) -> duck_control::io::Result<()> {
             self.0.lock().unwrap().set_torque(on)
         }
@@ -12006,6 +12011,9 @@ mod controller_wiring_tests {
         }
         fn confirmed_joint_gains(&self) -> Option<[Gains; NUM_JOINTS]> {
             self.inner.confirmed_joint_gains()
+        }
+        fn initial_confirmed_torque(&self) -> Option<bool> {
+            self.inner.initial_confirmed_torque()
         }
         fn reboot(&mut self, id: u8) -> duck_control::io::Result<()> {
             self.inner.reboot(id)
@@ -12072,6 +12080,9 @@ mod controller_wiring_tests {
         }
         fn confirmed_joint_gains(&self) -> Option<[Gains; NUM_JOINTS]> {
             self.inner.confirmed_joint_gains()
+        }
+        fn initial_confirmed_torque(&self) -> Option<bool> {
+            self.inner.initial_confirmed_torque()
         }
         fn reboot(&mut self, id: u8) -> duck_control::io::Result<()> {
             self.inner.reboot(id)
@@ -12155,6 +12166,7 @@ mod controller_wiring_tests {
         }
         fn restore_joint_gains(&mut self) -> duck_control::io::Result<()> { self.io.restore_joint_gains() }
         fn confirmed_joint_gains(&self) -> Option<[Gains; NUM_JOINTS]> { self.io.confirmed_joint_gains() }
+        fn initial_confirmed_torque(&self) -> Option<bool> { self.io.initial_confirmed_torque() }
         fn imu_ready(&self) -> bool { self.io.imu_ready() }
         fn reboot(&mut self, id: u8) -> duck_control::io::Result<()> { self.io.reboot(id) }
         fn slow_sensors(&mut self) -> duck_control::io::Result<duck_control::SlowSensors> { self.io.slow_sensors() }
